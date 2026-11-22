@@ -1,0 +1,627 @@
+package com.yume.core
+
+import com.yume.core.manifest.EntityManifest
+import com.yume.core.manifest.LoadedModule
+import com.yume.core.manifest.ModuleManifest
+import com.yume.core.storage.Database
+import kotlinx.coroutines.flow.Flow
+import kotlinx.serialization.decodeFromString
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.doubleOrNull
+import kotlinx.serialization.json.longOrNull
+import kotlinx.serialization.json.put
+
+class YumeCore(
+    modules: List<LoadedModule>,
+    private val database: Database,
+    private val deviceId: String,
+    private val productId: String,
+) {
+    private val json = Json { ignoreUnknownKeys = true }
+    private val moduleById = modules.associateBy { it.manifest.moduleId }
+    private val eventBus = EventBus()
+
+    init {
+        require(moduleById.size == modules.size) { "duplicate module_id" }
+        createInternalTables()
+        modules.forEach(::registerModule)
+        modules.forEach { validateSchema(it.manifest) }
+    }
+
+    fun modules(): List<LoadedModule> = moduleById.values.toList()
+
+    fun events(after: String? = null): Flow<CoreEvent> = eventBus.events(after)
+
+    fun read(request: ReadRequest): ReadResult {
+        val entity = resolve(request.moduleId, request.entity)
+        require(request.limit > 0) { "limit must be positive" }
+
+        val sql = StringBuilder("SELECT * FROM ${quote(entity.name)}")
+        val args = mutableListOf<Any?>()
+        val filters = mutableListOf<String>()
+
+        if ("deleted_at" in entity.columns) {
+            filters += "${quote("deleted_at")} IS NULL"
+        }
+        request.filter.forEach { (name, value) ->
+            require(name in entity.columns) { "unknown filter column: $name" }
+            if (value is JsonNull) {
+                filters += "${quote(name)} IS NULL"
+            } else {
+                filters += "${quote(name)} = ?"
+                args += toDatabaseValue(entity, name, value)
+            }
+        }
+        if (request.cursor != null) {
+            val cursor = json.decodeFromString<JsonArray>(request.cursor)
+            require(cursor.size == entity.key.size) { "invalid cursor" }
+            filters += cursorFilter(entity, cursor, args)
+        }
+        if (filters.isNotEmpty()) {
+            sql.append(" WHERE ").append(filters.joinToString(" AND "))
+        }
+        sql.append(" ORDER BY ")
+            .append(entity.key.joinToString(", ") { quote(it) })
+            .append(" LIMIT ?")
+        args += request.limit + 1
+
+        val rows = database.query(sql.toString(), args)
+        val items = rows.take(request.limit).map { rowToJson(entity, it) }
+        val nextCursor = if (rows.size > request.limit) {
+            encodeCursor(entity, rows[request.limit - 1])
+        } else {
+            null
+        }
+        return ReadResult(items, nextCursor)
+    }
+
+    fun write(request: WriteRequest): WriteResult {
+        val entity = resolve(request.moduleId, request.entity)
+        var entityId = ""
+        var friendId: String? = null
+
+        val record = database.transaction {
+            when (request.op) {
+                WriteOp.CREATE -> {
+                    val values = mutableMapOf<String, JsonElement>()
+                    request.data.forEach { (key, value) -> values[key] = value }
+                    ensureCreateValues(entity, values)
+                    val key = entity.key.map { values.getValue(it) }
+                    entityId = encodeEntityId(entity, key)
+                    friendId = values["friend_id"]?.jsonText()
+                    insertRow(entity, values)
+                    if (entity.sync) recordOutbox(request.moduleId, entity, entityId)
+                    readRowByKey(entity, key)?.let { rowToJson(entity, it) }
+                }
+
+                WriteOp.UPDATE -> {
+                    val key = entity.key.map {
+                        requireNotNull(request.data[it]) { "missing key column: $it" }
+                    }
+                    entityId = encodeEntityId(entity, key)
+                    friendId = request.data["friend_id"]?.jsonText()
+                    updateRow(entity, request.data, setTimestamp = true)
+                    if (entity.sync) recordOutbox(request.moduleId, entity, entityId)
+                    readRowByKey(entity, key)?.let { rowToJson(entity, it) }
+                }
+
+                WriteOp.DELETE -> {
+                    require("deleted_at" in entity.columns) {
+                        "entity ${entity.name} has no deleted_at"
+                    }
+                    val key = entity.key.map {
+                        requireNotNull(request.data[it]) { "missing key column: $it" }
+                    }
+                    entityId = encodeEntityId(entity, key)
+                    friendId = request.data["friend_id"]?.jsonText()
+                    softDelete(entity, key)
+                    if (entity.sync) {
+                        recordOutbox(request.moduleId, entity, entityId)
+                        recordTombstone(request.moduleId, entity, entityId)
+                    }
+                    null
+                }
+            }
+        }
+
+        emitModuleChanged(request.moduleId, entity.name, request.op, entityId, friendId)
+        return WriteResult(record)
+    }
+
+    fun pull(request: SyncPullRequest): SyncPullResult {
+        val moduleIds = if (request.moduleIds.isEmpty()) moduleById.keys.toList() else request.moduleIds
+        if (moduleIds.isEmpty()) return SyncPullResult(request.cursor)
+
+        val placeholders = moduleIds.joinToString(", ") { "?" }
+        val rows = database.query(
+            """
+            SELECT module_id, entity_type, entity_id, changed_at
+            FROM sync_outbox
+            WHERE changed_at > ? AND module_id IN ($placeholders)
+            ORDER BY changed_at, entity_type, entity_id
+            """.trimIndent(),
+            listOf(request.cursor ?: "") + moduleIds,
+        )
+
+        var cursor = request.cursor
+        val changes = mutableListOf<SyncChange>()
+        val tombstones = mutableListOf<SyncTombstone>()
+
+        rows.forEach { row ->
+            val moduleId = row["module_id"] as String
+            val entityType = row["entity_type"] as String
+            val entityId = row["entity_id"] as String
+            val changedAt = row["changed_at"] as String
+            val entity = moduleById[moduleId]?.manifest?.entities?.find { it.name == entityType }
+                ?: return@forEach
+            if (!entity.sync) return@forEach
+
+            if (cursor == null || changedAt > cursor) cursor = changedAt
+            val key = decodeEntityId(entity, entityId)
+            val local = readRowByKey(entity, key) ?: return@forEach
+            if (local["deleted_at"] != null) {
+                tombstones += SyncTombstone(moduleId, entityType, entityId, changedAt)
+            } else {
+                changes += SyncChange(
+                    moduleId = moduleId,
+                    entityType = entityType,
+                    entityId = entityId,
+                    updatedAt = local["updated_at"] as? String ?: changedAt,
+                    data = rowToJson(entity, local),
+                )
+            }
+        }
+        return SyncPullResult(cursor, changes, tombstones, false)
+    }
+
+    fun push(request: SyncPushRequest): SyncPushResult {
+        var appliedChanges = 0
+        var appliedTombstones = 0
+
+        database.transaction {
+            request.changes.forEach { change ->
+                if (applyChange(change)) appliedChanges += 1
+            }
+            request.tombstones.forEach { tombstone ->
+                if (applyTombstone(tombstone)) appliedTombstones += 1
+            }
+        }
+
+        eventBus.emit(
+            CoreEvent(
+                id = randomUuid(),
+                type = "sync.status",
+                sourceModule = "",
+                payload = buildJsonObject {
+                    put("changes", appliedChanges)
+                    put("tombstones", appliedTombstones)
+                },
+                createdAt = nowIso8601(),
+            ),
+        )
+        return SyncPushResult(request.cursor)
+    }
+
+    fun close() {
+        database.close()
+    }
+
+    private fun createInternalTables() {
+        database.execute(
+            """
+            CREATE TABLE IF NOT EXISTS module_registry (
+                module_id TEXT PRIMARY KEY,
+                version TEXT NOT NULL,
+                enabled INTEGER NOT NULL DEFAULT 1,
+                manifest_json TEXT NOT NULL DEFAULT '{}',
+                schema_version INTEGER NOT NULL DEFAULT 0,
+                installed_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            )
+            """.trimIndent(),
+        )
+        database.execute(
+            """
+            CREATE TABLE IF NOT EXISTS sync_tombstones (
+                module_id TEXT NOT NULL,
+                entity_type TEXT NOT NULL,
+                entity_id TEXT NOT NULL,
+                deleted_at TEXT NOT NULL,
+                device_id TEXT NOT NULL,
+                UNIQUE(module_id, entity_type, entity_id)
+            )
+            """.trimIndent(),
+        )
+        database.execute(
+            """
+            CREATE TABLE IF NOT EXISTS sync_outbox (
+                module_id TEXT NOT NULL,
+                entity_type TEXT NOT NULL,
+                entity_id TEXT NOT NULL,
+                changed_at TEXT NOT NULL,
+                attempts INTEGER NOT NULL DEFAULT 0,
+                last_error TEXT
+            )
+            """.trimIndent(),
+        )
+        database.execute(
+            """
+            CREATE TABLE IF NOT EXISTS sync_conflicts (
+                module_id TEXT NOT NULL,
+                entity_type TEXT NOT NULL,
+                entity_id TEXT NOT NULL,
+                local_updated_at TEXT,
+                remote_updated_at TEXT,
+                detail TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL
+            )
+            """.trimIndent(),
+        )
+        database.execute(
+            """
+            CREATE TABLE IF NOT EXISTS sync_state (
+                key TEXT PRIMARY KEY,
+                value_json TEXT NOT NULL DEFAULT '{}',
+                updated_at TEXT NOT NULL
+            )
+            """.trimIndent(),
+        )
+    }
+
+    private fun registerModule(module: LoadedModule) {
+        val manifest = module.manifest
+        val now = nowIso8601()
+        val existing = database.query(
+            "SELECT schema_version FROM module_registry WHERE module_id = ?",
+            listOf(manifest.moduleId),
+        ).firstOrNull()
+
+        if (existing == null) {
+            database.execute(
+                """
+                INSERT INTO module_registry
+                (module_id, version, enabled, manifest_json, schema_version, installed_at, updated_at)
+                VALUES (?, ?, 1, ?, 0, ?, ?)
+                """.trimIndent(),
+                listOf(manifest.moduleId, manifest.version, module.rawJson, now, now),
+            )
+        } else {
+            database.execute(
+                """
+                UPDATE module_registry
+                SET version = ?, manifest_json = ?, updated_at = ?
+                WHERE module_id = ?
+                """.trimIndent(),
+                listOf(manifest.version, module.rawJson, now, manifest.moduleId),
+            )
+        }
+
+        var current = (existing?.get("schema_version") as? Number)?.toInt() ?: 0
+        val pending = manifest.migrations.filter { it.version > current }
+        if (pending.isNotEmpty()) {
+            database.transaction {
+                pending.forEach { migration ->
+                    migration.sql.forEach { sql -> database.execute(sql) }
+                    current = migration.version
+                }
+                database.execute(
+                    """
+                    UPDATE module_registry
+                    SET schema_version = ?, updated_at = ?
+                    WHERE module_id = ?
+                    """.trimIndent(),
+                    listOf(current, nowIso8601(), manifest.moduleId),
+                )
+            }
+        }
+    }
+
+    private fun validateSchema(manifest: ModuleManifest) {
+        manifest.entities.forEach { entity ->
+            val rows = database.query("PRAGMA table_info(${quote(entity.name)})")
+            require(rows.isNotEmpty()) { "missing table: ${entity.name}" }
+            val actual = rows.associate {
+                (it["name"] as String) to (it["type"] as String).uppercase()
+            }
+            entity.columns.forEach { (name, type) ->
+                require(name in actual) { "missing column: ${entity.name}.$name" }
+                require(actual.getValue(name).startsWith(type.uppercase())) {
+                    "column type mismatch: ${entity.name}.$name"
+                }
+            }
+        }
+    }
+
+    private fun resolve(moduleId: String, entityName: String): EntityManifest {
+        val module = requireNotNull(moduleById[moduleId]) { "unknown module: $moduleId" }
+        return requireNotNull(module.manifest.entities.find { it.name == entityName }) {
+            "unknown entity: $entityName"
+        }
+    }
+
+    private fun ensureCreateValues(
+        entity: EntityManifest,
+        values: MutableMap<String, JsonElement>,
+    ) {
+        values.keys.forEach { require(it in entity.columns) { "unknown column: $it" } }
+        entity.key.forEach { key ->
+            if (key !in values && entity.key == listOf("id") && "id" in entity.columns) {
+                values["id"] = JsonPrimitive(randomUuid())
+            }
+            require(key in values) { "missing key column: $key" }
+        }
+        val now = nowIso8601()
+        if ("created_at" in entity.columns && "created_at" !in values) {
+            values["created_at"] = JsonPrimitive(now)
+        }
+        if ("updated_at" in entity.columns && "updated_at" !in values) {
+            values["updated_at"] = JsonPrimitive(now)
+        }
+        if ("origin_device_id" in entity.columns && "origin_device_id" !in values) {
+            values["origin_device_id"] = JsonPrimitive(deviceId)
+        }
+        if ("origin_product_id" in entity.columns && "origin_product_id" !in values) {
+            values["origin_product_id"] = JsonPrimitive(productId)
+        }
+    }
+
+    private fun insertRow(entity: EntityManifest, values: Map<String, JsonElement>) {
+        require(values.keys.all { it in entity.columns }) { "unknown column" }
+        val columns = values.keys.toList()
+        val sql = "INSERT INTO ${quote(entity.name)} " +
+            "(${columns.joinToString(", ") { quote(it) }}) VALUES " +
+            "(${columns.joinToString(", ") { "?" }})"
+        database.execute(sql, columns.map { toDatabaseValue(entity, it, values.getValue(it)) })
+    }
+
+    private fun updateRow(
+        entity: EntityManifest,
+        data: JsonObject,
+        setTimestamp: Boolean,
+    ) {
+        val values = mutableMapOf<String, JsonElement>()
+        data.forEach { (key, value) ->
+            if (key !in entity.key) values[key] = value
+        }
+        values.keys.forEach { require(it in entity.columns) { "unknown column: $it" } }
+        if (setTimestamp && "updated_at" in entity.columns) {
+            values["updated_at"] = JsonPrimitive(nowIso8601())
+        }
+        if (values.isEmpty()) return
+
+        val key = entity.key.map { requireNotNull(data[it]) { "missing key column: $it" } }
+        val sql = "UPDATE ${quote(entity.name)} SET " +
+            values.keys.joinToString(", ") { "${quote(it)} = ?" } +
+            " WHERE " + entity.key.joinToString(" AND ") { "${quote(it)} = ?" }
+        val args = values.keys.map { toDatabaseValue(entity, it, values.getValue(it)) } +
+            entity.key.mapIndexed { index, name ->
+                toDatabaseValue(entity, name, key[index])
+            }
+        database.execute(sql, args)
+    }
+
+    private fun softDelete(entity: EntityManifest, key: List<JsonElement>) {
+        val now = nowIso8601()
+        val sets = mutableListOf("${quote("deleted_at")} = ?")
+        val args = mutableListOf<Any?>(now)
+        if ("updated_at" in entity.columns) {
+            sets += "${quote("updated_at")} = ?"
+            args += now
+        }
+        val sql = "UPDATE ${quote(entity.name)} SET ${sets.joinToString(", ")} WHERE " +
+            entity.key.joinToString(" AND ") { "${quote(it)} = ?" }
+        args.addAll(entity.key.mapIndexed { index, name ->
+            toDatabaseValue(entity, name, key[index])
+        })
+        database.execute(sql, args)
+    }
+
+    private fun readRowByKey(
+        entity: EntityManifest,
+        key: List<JsonElement>,
+    ): Map<String, Any?>? {
+        val sql = "SELECT * FROM ${quote(entity.name)} WHERE " +
+            entity.key.joinToString(" AND ") { "${quote(it)} = ?" }
+        val args = entity.key.mapIndexed { index, name ->
+            toDatabaseValue(entity, name, key[index])
+        }
+        return database.query(sql, args).firstOrNull()
+    }
+
+    private fun recordOutbox(moduleId: String, entity: EntityManifest, entityId: String) {
+        database.execute(
+            """
+            INSERT INTO sync_outbox (module_id, entity_type, entity_id, changed_at)
+            VALUES (?, ?, ?, ?)
+            """.trimIndent(),
+            listOf(moduleId, entity.name, entityId, nowIso8601()),
+        )
+    }
+
+    private fun recordTombstone(moduleId: String, entity: EntityManifest, entityId: String) {
+        database.execute(
+            """
+            INSERT OR REPLACE INTO sync_tombstones
+            (module_id, entity_type, entity_id, deleted_at, device_id)
+            VALUES (?, ?, ?, ?, ?)
+            """.trimIndent(),
+            listOf(moduleId, entity.name, entityId, nowIso8601(), deviceId),
+        )
+    }
+
+    private fun recordConflict(change: SyncChange, localUpdatedAt: String) {
+        database.execute(
+            """
+            INSERT INTO sync_conflicts
+            (module_id, entity_type, entity_id, local_updated_at, remote_updated_at, detail, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            """.trimIndent(),
+            listOf(
+                change.moduleId,
+                change.entityType,
+                change.entityId,
+                localUpdatedAt,
+                change.updatedAt,
+                "same updated_at",
+                nowIso8601(),
+            ),
+        )
+    }
+
+    private fun applyChange(change: SyncChange): Boolean {
+        val entity = moduleById[change.moduleId]?.manifest?.entities
+            ?.find { it.name == change.entityType } ?: return false
+        if (!entity.sync) return false
+
+        val key = entity.key.map {
+            requireNotNull(change.data[it]) { "missing key column: $it" }
+        }
+        val local = readRowByKey(entity, key)
+        if (local != null) {
+            val localUpdatedAt = local["updated_at"] as? String ?: ""
+            if (localUpdatedAt > change.updatedAt) return false
+            if (localUpdatedAt == change.updatedAt) {
+                if (rowToJson(entity, local) != change.data) {
+                    recordConflict(change, localUpdatedAt)
+                }
+                return false
+            }
+            updateRow(entity, change.data, setTimestamp = false)
+        } else {
+            insertRow(entity, change.data)
+        }
+        return true
+    }
+
+    private fun applyTombstone(tombstone: SyncTombstone): Boolean {
+        val entity = moduleById[tombstone.moduleId]?.manifest?.entities
+            ?.find { it.name == tombstone.entityType } ?: return false
+        if (!entity.sync || "deleted_at" !in entity.columns) return false
+
+        val key = decodeEntityId(entity, tombstone.entityId)
+        val local = readRowByKey(entity, key)
+        if (local != null) {
+            val localUpdatedAt = local["updated_at"] as? String ?: ""
+            if (localUpdatedAt > tombstone.deletedAt) return false
+            softDelete(entity, key)
+        }
+        recordTombstone(tombstone.moduleId, entity, tombstone.entityId)
+        return true
+    }
+
+    private fun cursorFilter(
+        entity: EntityManifest,
+        cursor: JsonArray,
+        args: MutableList<Any?>,
+    ): String {
+        val parts = entity.key.indices.map { index ->
+            val equal = entity.key.take(index).map { "${quote(it)} = ?" }
+            val greater = "${quote(entity.key[index])} > ?"
+            if (equal.isEmpty()) {
+                greater
+            } else {
+                "(${equal.joinToString(" AND ")} AND $greater)"
+            }
+        }
+        entity.key.indices.forEach { index ->
+            entity.key.take(index).forEach { name ->
+                args += toDatabaseValue(entity, name, cursor[index])
+            }
+            args += toDatabaseValue(entity, entity.key[index], cursor[index])
+        }
+        return "(${parts.joinToString(" OR ")})"
+    }
+
+    private fun encodeCursor(entity: EntityManifest, row: Map<String, Any?>): String {
+        val values = entity.key.map { row.getValue(it).toJsonValue() }
+        return JsonArray(values).toString()
+    }
+
+    private fun encodeEntityId(entity: EntityManifest, key: List<JsonElement>): String {
+        return if (entity.key.size == 1) {
+            key.first().jsonText() ?: key.first().toString()
+        } else {
+            JsonArray(key).toString()
+        }
+    }
+
+    private fun decodeEntityId(entity: EntityManifest, entityId: String): List<JsonElement> {
+        return if (entity.key.size == 1) {
+            listOf(JsonPrimitive(entityId))
+        } else {
+            json.decodeFromString<JsonArray>(entityId).toList()
+        }
+    }
+
+    private fun rowToJson(entity: EntityManifest, row: Map<String, Any?>): JsonObject {
+        return buildJsonObject {
+            entity.columns.keys.forEach { name ->
+                put(name, row[name].toJsonValue())
+            }
+        }
+    }
+
+    private fun toDatabaseValue(
+        entity: EntityManifest,
+        column: String,
+        value: JsonElement,
+    ): Any? {
+        if (value is JsonNull) return null
+        val primitive = value as JsonPrimitive
+        return when (entity.columns.getValue(column).uppercase()) {
+            "INTEGER" -> primitive.longOrNull ?: primitive.content.toLong()
+            "REAL" -> primitive.doubleOrNull ?: primitive.content.toDouble()
+            "BLOB" -> decodeBytes(primitive.content)
+            else -> primitive.contentOrNull ?: primitive.toString()
+        }
+    }
+
+    private fun emitModuleChanged(
+        moduleId: String,
+        entity: String,
+        op: WriteOp,
+        entityId: String,
+        friendId: String?,
+    ) {
+        eventBus.emit(
+            CoreEvent(
+                id = randomUuid(),
+                type = "module.changed",
+                sourceModule = moduleId,
+                friendId = friendId,
+                payload = buildJsonObject {
+                    put("entity", entity)
+                    put("op", op.name.lowercase())
+                    put("entity_id", entityId)
+                },
+                createdAt = nowIso8601(),
+            ),
+        )
+    }
+
+    private fun quote(identifier: String): String {
+        require(Regex("[A-Za-z_][A-Za-z0-9_]*").matches(identifier)) {
+            "invalid identifier: $identifier"
+        }
+        return "\"$identifier\""
+    }
+}
+
+private fun Any?.toJsonValue(): JsonElement = when (this) {
+    null -> JsonNull
+    is String -> JsonPrimitive(this)
+    is Boolean -> JsonPrimitive(this)
+    is ByteArray -> JsonPrimitive(encodeBytes(this))
+    is Number -> JsonPrimitive(this)
+    else -> JsonPrimitive(toString())
+}
+
+private fun JsonElement.jsonText(): String? =
+    (this as? JsonPrimitive)?.contentOrNull

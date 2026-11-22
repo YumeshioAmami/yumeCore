@@ -2,6 +2,7 @@ import org.jetbrains.kotlin.gradle.dsl.JvmTarget
 
 plugins {
     kotlin("multiplatform") version "2.1.20"
+    kotlin("plugin.serialization") version "2.1.20"
     id("com.android.library") version "8.7.3"
 }
 
@@ -22,8 +23,23 @@ kotlin {
     }
 
     sourceSets {
+        commonMain.dependencies {
+            implementation("org.jetbrains.kotlinx:kotlinx-coroutines-core:1.10.1")
+            implementation("org.jetbrains.kotlinx:kotlinx-serialization-json:1.8.1")
+        }
+
         commonTest.dependencies {
             implementation(kotlin("test"))
+        }
+
+        jvmMain.dependencies {
+            implementation("org.xerial:sqlite-jdbc:3.54.1.0")
+        }
+
+        androidInstrumentedTest.dependencies {
+            implementation(kotlin("test"))
+            implementation("androidx.test:runner:1.6.2")
+            implementation("androidx.test.ext:junit:1.2.1")
         }
     }
 }
@@ -34,6 +50,7 @@ android {
 
     defaultConfig {
         minSdk = 26
+        testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
     compileOptions {
