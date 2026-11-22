@@ -1,4 +1,6 @@
 import org.jetbrains.kotlin.gradle.dsl.JvmTarget
+import org.gradle.api.tasks.JavaExec
+import org.gradle.api.tasks.bundling.Jar
 
 plugins {
     kotlin("multiplatform") version "2.1.20"
@@ -34,6 +36,11 @@ kotlin {
 
         jvmMain.dependencies {
             implementation("org.xerial:sqlite-jdbc:3.54.1.0")
+            implementation("io.ktor:ktor-server-core-jvm:3.1.1")
+            implementation("io.ktor:ktor-server-netty-jvm:3.1.1")
+            implementation("io.ktor:ktor-server-content-negotiation-jvm:3.1.1")
+            implementation("io.ktor:ktor-serialization-kotlinx-json-jvm:3.1.1")
+            implementation("io.ktor:ktor-server-websockets-jvm:3.1.1")
         }
 
         androidInstrumentedTest.dependencies {
@@ -42,6 +49,26 @@ kotlin {
             implementation("androidx.test.ext:junit:1.2.1")
         }
     }
+}
+
+tasks.register<JavaExec>("runHost") {
+    group = "application"
+    dependsOn("jvmJar")
+    classpath = files(tasks.named("jvmJar")) + configurations["jvmRuntimeClasspath"]
+    mainClass.set("com.yume.core.host.MainKt")
+}
+
+tasks.register<Jar>("hostJar") {
+    group = "build"
+    dependsOn("jvmJar")
+    archiveFileName.set("yumeCoreHost.jar")
+    duplicatesStrategy = DuplicatesStrategy.EXCLUDE
+    manifest {
+        attributes["Main-Class"] = "com.yume.core.host.MainKt"
+    }
+    from(kotlin.jvm().compilations.getByName("main").output.allOutputs)
+    from(configurations["jvmRuntimeClasspath"].map { if (it.isDirectory) it else zipTree(it) })
+    exclude("META-INF/*.SF", "META-INF/*.DSA", "META-INF/*.RSA")
 }
 
 android {

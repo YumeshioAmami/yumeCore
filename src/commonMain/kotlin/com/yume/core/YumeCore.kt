@@ -39,6 +39,8 @@ class YumeCore(
 
     fun events(after: String? = null): Flow<CoreEvent> = eventBus.events(after)
 
+    fun eventHistory(after: String? = null): List<CoreEvent> = eventBus.history(after)
+
     fun read(request: ReadRequest): ReadResult {
         val entity = resolve(request.moduleId, request.entity)
         require(request.limit > 0) { "limit must be positive" }
@@ -61,14 +63,14 @@ class YumeCore(
         }
         if (request.cursor != null) {
             val cursor = json.decodeFromString<JsonArray>(request.cursor)
-            require(cursor.size == entity.key.size) { "invalid cursor" }
+            require(cursor.size == orderColumns(entity).size) { "invalid cursor" }
             filters += cursorFilter(entity, cursor, args)
         }
         if (filters.isNotEmpty()) {
             sql.append(" WHERE ").append(filters.joinToString(" AND "))
         }
         sql.append(" ORDER BY ")
-            .append(entity.key.joinToString(", ") { quote(it) })
+            .append(orderColumns(entity).joinToString(", ") { quote(it) })
             .append(" LIMIT ?")
         args += request.limit + 1
 
@@ -521,28 +523,32 @@ class YumeCore(
         cursor: JsonArray,
         args: MutableList<Any?>,
     ): String {
-        val parts = entity.key.indices.map { index ->
-            val equal = entity.key.take(index).map { "${quote(it)} = ?" }
-            val greater = "${quote(entity.key[index])} > ?"
+        val columns = orderColumns(entity)
+        val parts = columns.indices.map { index ->
+            val equal = columns.take(index).map { "${quote(it)} = ?" }
+            val greater = "${quote(columns[index])} > ?"
             if (equal.isEmpty()) {
                 greater
             } else {
                 "(${equal.joinToString(" AND ")} AND $greater)"
             }
         }
-        entity.key.indices.forEach { index ->
-            entity.key.take(index).forEach { name ->
+        columns.indices.forEach { index ->
+            columns.take(index).forEach { name ->
                 args += toDatabaseValue(entity, name, cursor[index])
             }
-            args += toDatabaseValue(entity, entity.key[index], cursor[index])
+            args += toDatabaseValue(entity, columns[index], cursor[index])
         }
         return "(${parts.joinToString(" OR ")})"
     }
 
     private fun encodeCursor(entity: EntityManifest, row: Map<String, Any?>): String {
-        val values = entity.key.map { row.getValue(it).toJsonValue() }
+        val values = orderColumns(entity).map { row.getValue(it).toJsonValue() }
         return JsonArray(values).toString()
     }
+
+    private fun orderColumns(entity: EntityManifest): List<String> =
+        if ("created_at" in entity.columns) listOf("created_at") + entity.key else entity.key
 
     private fun encodeEntityId(entity: EntityManifest, key: List<JsonElement>): String {
         return if (entity.key.size == 1) {

@@ -15,14 +15,17 @@ class EventBus {
     }
 
     fun events(after: String? = null): Flow<CoreEvent> = flow {
+        val snapshot = history(after)
+        snapshot.forEach { emit(it) }
+        emitAll(live)
+    }
+
+    fun history(after: String? = null): List<CoreEvent> {
         val snapshot = history.toList()
         val start = when {
             after == null -> 0
             else -> snapshot.indexOfFirst { it.id == after }.let { if (it < 0) 0 else it + 1 }
         }
-        snapshot.drop(start).forEach { emit(it) }
-        emitAll(live)
+        return snapshot.drop(start)
     }
-
-    fun history(): List<CoreEvent> = history.toList()
 }
