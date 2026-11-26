@@ -9,7 +9,7 @@ plugins {
 }
 
 group = "com.yume"
-version = "0.1.0"
+version = "0.2.0"
 
 kotlin {
     androidTarget {
@@ -36,11 +36,16 @@ kotlin {
 
         jvmMain.dependencies {
             implementation("org.xerial:sqlite-jdbc:3.54.1.0")
+            implementation("org.jmdns:jmdns:3.5.12")
             implementation("io.ktor:ktor-server-core-jvm:3.1.1")
             implementation("io.ktor:ktor-server-netty-jvm:3.1.1")
             implementation("io.ktor:ktor-server-content-negotiation-jvm:3.1.1")
             implementation("io.ktor:ktor-serialization-kotlinx-json-jvm:3.1.1")
             implementation("io.ktor:ktor-server-websockets-jvm:3.1.1")
+        }
+
+        androidMain.dependencies {
+            implementation("org.jmdns:jmdns:3.5.12")
         }
 
         androidInstrumentedTest.dependencies {

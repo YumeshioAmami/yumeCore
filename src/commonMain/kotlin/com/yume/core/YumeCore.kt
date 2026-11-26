@@ -183,16 +183,22 @@ class YumeCore(
         return SyncPullResult(cursor, changes, tombstones, false)
     }
 
-    fun push(request: SyncPushRequest): SyncPushResult {
+    fun push(request: SyncPushRequest, rebroadcast: Boolean = false): SyncPushResult {
         var appliedChanges = 0
         var appliedTombstones = 0
 
         database.transaction {
             request.changes.forEach { change ->
-                if (applyChange(change)) appliedChanges += 1
+                if (applyChange(change)) {
+                    appliedChanges += 1
+                    if (rebroadcast) recordRemoteChange(change)
+                }
             }
             request.tombstones.forEach { tombstone ->
-                if (applyTombstone(tombstone)) appliedTombstones += 1
+                if (applyTombstone(tombstone)) {
+                    appliedTombstones += 1
+                    if (rebroadcast) recordRemoteTombstone(tombstone)
+                }
             }
         }
 
@@ -209,6 +215,191 @@ class YumeCore(
             ),
         )
         return SyncPushResult(request.cursor)
+    }
+
+    fun devices(): List<DeviceRecord> = database.query(
+        "SELECT * FROM devices ORDER BY created_at, id",
+    ).map {
+        DeviceRecord(
+            id = it["id"] as String,
+            name = it["name"] as String,
+            kind = it["kind"] as String,
+            productId = it["product_id"] as String,
+            lastSeenAt = it["last_seen_at"] as String?,
+            createdAt = it["created_at"] as String,
+        )
+    }
+
+    fun upsertDevice(device: DeviceRecord) {
+        database.execute(
+            """
+            INSERT INTO devices (id, name, kind, product_id, last_seen_at, created_at)
+            VALUES (?, ?, ?, ?, ?, ?)
+            ON CONFLICT(id) DO UPDATE SET
+                name = excluded.name,
+                kind = excluded.kind,
+                product_id = excluded.product_id,
+                last_seen_at = excluded.last_seen_at
+            """.trimIndent(),
+            listOf(
+                device.id,
+                device.name,
+                device.kind,
+                device.productId,
+                device.lastSeenAt,
+                device.createdAt,
+            ),
+        )
+    }
+
+    fun peers(): List<PeerRecord> = database.query(
+        "SELECT * FROM peers ORDER BY created_at, id",
+    ).map {
+        PeerRecord(
+            id = it["id"] as String,
+            productId = it["product_id"] as String,
+            deviceId = it["device_id"] as String,
+            name = it["name"] as String,
+            kind = it["kind"] as String,
+            lastSeenAt = it["last_seen_at"] as String?,
+            createdAt = it["created_at"] as String,
+            pairSecret = it["pair_secret"] as String,
+        )
+    }
+
+    fun peer(peerId: String): PeerRecord? = peers().find { it.id == peerId }
+
+    fun createPeer(
+        peerId: String,
+        productId: String,
+        deviceId: String,
+        name: String,
+        kind: String,
+        pairSecret: String,
+    ): PeerRecord {
+        val now = nowIso8601()
+        upsertDevice(DeviceRecord(deviceId, name, kind, productId, now, now))
+        database.execute(
+            """
+            INSERT OR REPLACE INTO peers
+            (id, product_id, device_id, name, kind, last_seen_at, created_at, pair_secret)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """.trimIndent(),
+            listOf(peerId, productId, deviceId, name, kind, now, now, pairSecret),
+        )
+        return PeerRecord(peerId, productId, deviceId, name, kind, now, now, pairSecret)
+    }
+
+    fun grants(peerId: String): List<GrantRecord> = database.query(
+        "SELECT * FROM grants WHERE peer_id = ? AND revoked_at IS NULL ORDER BY module_id",
+        listOf(peerId),
+    ).map {
+        GrantRecord(
+            peerId = it["peer_id"] as String,
+            moduleId = it["module_id"] as String,
+            resourceId = it["resource_id"] as String?,
+            permission = it["permission"] as String,
+            createdAt = it["created_at"] as String,
+            revokedAt = it["revoked_at"] as String?,
+        )
+    }
+
+    fun grant(peerId: String, request: GrantRequest) {
+        require(request.permission == "read" || request.permission == "write") {
+            "invalid permission"
+        }
+        val existing = database.query(
+            """
+            SELECT id FROM grants
+            WHERE peer_id = ? AND module_id = ? AND
+              ${if (request.resourceId == null) "resource_id IS NULL" else "resource_id = ?"}
+              AND revoked_at IS NULL
+            LIMIT 1
+            """.trimIndent(),
+            buildList {
+                add(peerId)
+                add(request.moduleId)
+                request.resourceId?.let(::add)
+            },
+        ).firstOrNull()
+        if (existing == null) {
+            database.execute(
+                """
+                INSERT INTO grants (id, peer_id, module_id, resource_id, permission, created_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """.trimIndent(),
+                listOf(
+                    randomUuid(),
+                    peerId,
+                    request.moduleId,
+                    request.resourceId,
+                    request.permission,
+                    nowIso8601(),
+                ),
+            )
+        } else {
+            database.execute(
+                "UPDATE grants SET permission = ? WHERE id = ?",
+                listOf(request.permission, existing["id"] as String),
+            )
+        }
+    }
+
+    fun revokeGrant(peerId: String, moduleId: String, resourceId: String? = null) {
+        database.execute(
+            """
+            UPDATE grants SET revoked_at = ?
+            WHERE peer_id = ? AND module_id = ? AND
+              ${if (resourceId == null) "resource_id IS NULL" else "resource_id = ?"}
+              AND revoked_at IS NULL
+            """.trimIndent(),
+            buildList {
+                add(nowIso8601())
+                add(peerId)
+                add(moduleId)
+                resourceId?.let(::add)
+            },
+        )
+    }
+
+    fun hasGrant(
+        peerId: String,
+        moduleId: String,
+        resourceId: String? = null,
+        write: Boolean = false,
+    ): Boolean = grants(peerId).any { grant ->
+        grant.moduleId == moduleId &&
+            (grant.resourceId == null || grant.resourceId == resourceId) &&
+            (grant.permission == "write" || !write)
+    }
+
+    fun syncConflicts(): List<SyncConflictRecord> = database.query(
+        "SELECT * FROM sync_conflicts ORDER BY created_at, entity_id",
+    ).map {
+        SyncConflictRecord(
+            moduleId = it["module_id"] as String,
+            entityType = it["entity_type"] as String,
+            entityId = it["entity_id"] as String,
+            localUpdatedAt = it["local_updated_at"] as String?,
+            remoteUpdatedAt = it["remote_updated_at"] as String?,
+            detail = it["detail"] as String,
+            createdAt = it["created_at"] as String,
+        )
+    }
+
+    fun syncState(key: String): String? = database.query(
+        "SELECT value_json FROM sync_state WHERE key = ?",
+        listOf(key),
+    ).firstOrNull()?.get("value_json") as String?
+
+    fun putSyncState(key: String, valueJson: String) {
+        database.execute(
+            """
+            INSERT INTO sync_state (key, value_json, updated_at) VALUES (?, ?, ?)
+            ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at
+            """.trimIndent(),
+            listOf(key, valueJson, nowIso8601()),
+        )
     }
 
     fun close() {
@@ -272,6 +463,45 @@ class YumeCore(
                 key TEXT PRIMARY KEY,
                 value_json TEXT NOT NULL DEFAULT '{}',
                 updated_at TEXT NOT NULL
+            )
+            """.trimIndent(),
+        )
+        database.execute(
+            """
+            CREATE TABLE IF NOT EXISTS devices (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                kind TEXT NOT NULL DEFAULT 'unknown',
+                product_id TEXT NOT NULL DEFAULT '',
+                last_seen_at TEXT,
+                created_at TEXT NOT NULL
+            )
+            """.trimIndent(),
+        )
+        database.execute(
+            """
+            CREATE TABLE IF NOT EXISTS peers (
+                id TEXT PRIMARY KEY,
+                product_id TEXT NOT NULL,
+                device_id TEXT NOT NULL,
+                name TEXT NOT NULL,
+                kind TEXT NOT NULL DEFAULT '',
+                last_seen_at TEXT,
+                created_at TEXT NOT NULL,
+                pair_secret TEXT NOT NULL DEFAULT ''
+            )
+            """.trimIndent(),
+        )
+        database.execute(
+            """
+            CREATE TABLE IF NOT EXISTS grants (
+                id TEXT PRIMARY KEY,
+                peer_id TEXT NOT NULL,
+                module_id TEXT NOT NULL,
+                resource_id TEXT,
+                permission TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                revoked_at TEXT
             )
             """.trimIndent(),
         )
@@ -456,6 +686,21 @@ class YumeCore(
             """.trimIndent(),
             listOf(moduleId, entity.name, entityId, nowIso8601(), deviceId),
         )
+    }
+
+    private fun recordRemoteChange(change: SyncChange) {
+        val entity = moduleById[change.moduleId]?.manifest?.entities
+            ?.find { it.name == change.entityType } ?: return
+        if (!entity.sync) return
+        recordOutbox(change.moduleId, entity, change.entityId)
+    }
+
+    private fun recordRemoteTombstone(tombstone: SyncTombstone) {
+        val entity = moduleById[tombstone.moduleId]?.manifest?.entities
+            ?.find { it.name == tombstone.entityType } ?: return
+        if (!entity.sync) return
+        recordOutbox(tombstone.moduleId, entity, tombstone.entityId)
+        recordTombstone(tombstone.moduleId, entity, tombstone.entityId)
     }
 
     private fun recordConflict(change: SyncChange, localUpdatedAt: String) {
