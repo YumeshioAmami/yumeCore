@@ -12,6 +12,7 @@ import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.put
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
@@ -230,6 +231,42 @@ class YumeCoreJvmTest {
         }
     }
 
+    @Test
+    fun enforcesGrantAccessAndFindsAssetReferences() {
+        val path = Files.createTempFile("yumecore-grant", ".db").toString()
+        val core = newCore(path, "device-a")
+        try {
+            core.createPeer("peer-other", "other", "device-b", "other", "unknown", "secret")
+            assertFailsWith<IllegalArgumentException> {
+                core.grant("peer-other", GrantRequest("thought", null, "write"))
+            }
+
+            core.createPeer("peer-friend", "yumeFriend", "device-c", "friend", "unknown", "secret")
+            core.grant("peer-friend", GrantRequest("thought", null, "write"))
+            assertTrue(core.hasGrant("peer-friend", "thought", write = true))
+
+            core.write(
+                WriteRequest(
+                    moduleId = "thought",
+                    entity = "thoughts",
+                    op = WriteOp.CREATE,
+                    data = buildJsonObject {
+                        put("friend_id", "friend-1")
+                        put("content", "asset")
+                        put("kind", "casual")
+                        put("state", "pending")
+                        put("source", "model")
+                        put("asset_id", "asset-1")
+                    },
+                ),
+            )
+            assertEquals(setOf("thought"), core.assetModules("asset-1"))
+        } finally {
+            core.close()
+            Files.deleteIfExists(java.nio.file.Path.of(path))
+        }
+    }
+
     private fun newCore(path: String, deviceId: String): YumeCore =
         YumeCore(
             modules = listOf(ManifestLoader.load(testManifest())),
@@ -249,11 +286,12 @@ private fun testManifest(): String =
           "name": "thoughts",
           "key": ["id"],
           "sync": true,
-          "assets": false,
+          "assets": true,
           "columns": {
             "id": "TEXT",
             "friend_id": "TEXT",
             "content": "TEXT",
+            "asset_id": "TEXT",
             "kind": "TEXT",
             "due_at": "TEXT",
             "schedule_id": "TEXT",
@@ -273,9 +311,12 @@ private fun testManifest(): String =
         {
           "version": 1,
           "sql": [
-            "CREATE TABLE thoughts (id TEXT PRIMARY KEY, friend_id TEXT NOT NULL, content TEXT NOT NULL, kind TEXT NOT NULL, due_at TEXT, schedule_id TEXT, state TEXT NOT NULL, source TEXT NOT NULL, said_at TEXT, expires_at TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, deleted_at TEXT, origin_device_id TEXT NOT NULL, origin_product_id TEXT NOT NULL);"
+            "CREATE TABLE thoughts (id TEXT PRIMARY KEY, friend_id TEXT NOT NULL, content TEXT NOT NULL, asset_id TEXT, kind TEXT NOT NULL, due_at TEXT, schedule_id TEXT, state TEXT NOT NULL, source TEXT NOT NULL, said_at TEXT, expires_at TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, deleted_at TEXT, origin_device_id TEXT NOT NULL, origin_product_id TEXT NOT NULL);"
           ]
         }
+      ],
+      "access": [
+        { "product_id": "yumeFriend", "permission": "write" }
       ]
     }
     """.trimIndent()

@@ -49,16 +49,17 @@ class SyncRunner(
             .filter { it.permission == "write" }
             .map { it.moduleId }
             .toSet()
+        resetCursorsOnGrantChange(peer.id, pullModules, pushModules)
         var pushed = 0
         var pulled = 0
         var assetsSent = 0
         var assetsReceived = 0
 
-        if (direction == "push" || direction == "both") {
+        if ((direction == "push" || direction == "both") && pushModules.isNotEmpty()) {
             val cursor = cursor("peer:${peer.id}:push_cursor")
-            val local = core.pull(SyncPullRequest(deviceId, cursor, pullModules))
-            val changes = local.changes.filter { it.moduleId in pushModules }
-            val tombstones = local.tombstones.filter { it.moduleId in pushModules }
+            val local = core.pull(SyncPullRequest(deviceId, cursor, pushModules.toList()))
+            val changes = local.changes
+            val tombstones = local.tombstones
             if (changes.isNotEmpty() || tombstones.isNotEmpty()) {
                 val body = json.encodeToString(
                     SyncPushRequest(deviceId, cursor, changes, tombstones),
@@ -75,7 +76,7 @@ class SyncRunner(
             core.putSyncState("peer:${peer.id}:push_cursor", local.cursor.orEmpty())
         }
 
-        if (direction == "pull" || direction == "both") {
+        if ((direction == "pull" || direction == "both") && pullModules.isNotEmpty()) {
             val cursor = cursor("peer:${peer.id}:pull_cursor")
             val body = json.encodeToString(
                 SyncPullRequest(deviceId, cursor, pullModules),
@@ -278,6 +279,19 @@ class SyncRunner(
 
     private fun cursor(key: String): String? =
         core.syncState(key)?.takeIf { it.isNotBlank() && it != "null" }
+
+    private fun resetCursorsOnGrantChange(
+        peerId: String,
+        readable: List<String>,
+        writable: Set<String>,
+    ) {
+        val signature = readable.sorted().joinToString(",") + "|" + writable.sorted().joinToString(",")
+        val key = "peer:$peerId:grant_signature"
+        if (core.syncState(key) == signature) return
+        core.putSyncState("peer:$peerId:push_cursor", "")
+        core.putSyncState("peer:$peerId:pull_cursor", "")
+        core.putSyncState(key, signature)
+    }
 
     private fun setting(key: String): String? = core.read(
         ReadRequest(

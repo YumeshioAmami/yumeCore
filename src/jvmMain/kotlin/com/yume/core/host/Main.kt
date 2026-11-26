@@ -7,7 +7,9 @@ import com.yume.core.PeerDiscovery
 import com.yume.core.PeerRecord
 import com.yume.core.ReadRequest
 import com.yume.core.SyncPullRequest
+import com.yume.core.SyncPullResult
 import com.yume.core.SyncPushRequest
+import com.yume.core.SyncPushResult
 import com.yume.core.YUME_CORE_VERSION
 import com.yume.core.YumeCore
 import com.yume.core.manifest.LoadedModule
@@ -130,6 +132,24 @@ fun main(args: Array<String>) {
     fun peerFromCall(call: io.ktor.server.application.ApplicationCall): PeerRecord? =
         peerFromToken(call.request.headers["X-YF-Peer-Token"])
 
+    fun discoveredDevices(): List<DiscoveredDevice> = discovered.values
+        .sortedBy { it.deviceId }
+        .map {
+            DiscoveredDevice(
+                id = it.deviceId,
+                name = it.productId,
+                kind = "unknown",
+                productId = it.productId,
+                host = it.host,
+                port = it.port,
+            )
+        }
+
+    fun grantedModules(peer: PeerRecord, write: Boolean): Set<String> = core.grants(peer.id)
+        .filter { if (write) it.permission == "write" else it.permission == "read" || it.permission == "write" }
+        .map { it.moduleId }
+        .toSet()
+
     suspend fun error(call: io.ktor.server.application.ApplicationCall, code: HttpStatusCode, message: String) {
         call.respond(code, HostError(HostErrorBody(code.value.toString(), message)))
     }
@@ -157,20 +177,10 @@ fun main(args: Array<String>) {
                     }
                 }
                 get("/devices") {
-                    call.respond(
-                        discovered.values
-                            .sortedBy { it.deviceId }
-                            .map {
-                                DiscoveredDevice(
-                                    id = it.deviceId,
-                                    name = it.productId,
-                                    kind = "unknown",
-                                    productId = it.productId,
-                                    host = it.host,
-                                    port = it.port,
-                                )
-                            },
-                    )
+                    call.respond(discoveredDevices())
+                }
+                post("/sync/discover") {
+                    call.respond(discoveredDevices())
                 }
                 get("/peers") {
                     call.respond(core.peers())
@@ -331,6 +341,9 @@ fun main(args: Array<String>) {
                         .filter { it.permission == "read" || it.permission == "write" }
                         .map { it.moduleId }
                         .toSet()
+                    if (allowed.isEmpty()) {
+                        return@post call.respond(SyncPullResult(request.cursor))
+                    }
                     val modules = if (request.moduleIds.isEmpty()) {
                         allowed.toList()
                     } else {
@@ -349,6 +362,9 @@ fun main(args: Array<String>) {
                         .filter { it.permission == "write" }
                         .map { it.moduleId }
                         .toSet()
+                    if (writable.isEmpty()) {
+                        return@post call.respond(SyncPushResult(request.cursor))
+                    }
                     call.respond(
                         core.push(
                             request.copy(
@@ -362,22 +378,41 @@ fun main(args: Array<String>) {
                     error(call, HttpStatusCode.NotFound, "未声明可调用能力")
                 }
                 get("/assets") {
-                    peerFromCall(call)
+                    val peer = peerFromCall(call)
                         ?: return@get error(call, HttpStatusCode.Unauthorized, "token 无效")
-                    call.respond(AssetListResponse(assets.list()))
+                    val readable = grantedModules(peer, write = false)
+                    call.respond(
+                        AssetListResponse(
+                            assets.list().filter { asset ->
+                                core.assetModules(asset.assetId).any { it in readable }
+                            },
+                        ),
+                    )
                 }
                 get("/assets/{sha256}") {
-                    peerFromCall(call)
+                    val peer = peerFromCall(call)
                         ?: return@get error(call, HttpStatusCode.Unauthorized, "token 无效")
-                    val file = assets.file(call.parameters["sha256"]!!)
+                    val sha = call.parameters["sha256"]!!
+                    val info = assets.list().firstOrNull { it.sha256 == sha }
+                        ?: return@get error(call, HttpStatusCode.NotFound, "附件不存在")
+                    val readable = grantedModules(peer, write = false)
+                    if (core.assetModules(info.assetId).none { it in readable }) {
+                        return@get error(call, HttpStatusCode.Forbidden, "附件未授权")
+                    }
+                    val file = assets.file(sha)
                         ?: return@get error(call, HttpStatusCode.NotFound, "附件不存在")
                     call.respondBytes(file.readBytes(), ContentType.Application.OctetStream)
                 }
                 post("/assets/{sha256}") {
-                    peerFromCall(call)
+                    val peer = peerFromCall(call)
                         ?: return@post error(call, HttpStatusCode.Unauthorized, "token 无效")
                     val sha = call.parameters["sha256"]!!
                     val assetId = call.request.queryParameters["asset_id"]
+                        ?: return@post error(call, HttpStatusCode.BadRequest, "缺少 asset_id")
+                    val writable = grantedModules(peer, write = true)
+                    if (core.assetModules(assetId).none { it in writable }) {
+                        return@post error(call, HttpStatusCode.Forbidden, "附件未授权")
+                    }
                     val mime = call.request.queryParameters["mime"] ?: "application/octet-stream"
                     assets.save(sha, assetId, mime, call.receive())
                     call.respond(HttpStatusCode.NoContent)
@@ -419,6 +454,7 @@ fun main(args: Array<String>) {
                         }
                         val sha = call.parameters["sha256"]!!
                         val assetId = call.request.queryParameters["asset_id"]
+                            ?: return@post error(call, HttpStatusCode.BadRequest, "缺少 asset_id")
                         val mime = call.request.queryParameters["mime"] ?: "application/octet-stream"
                         assets.save(sha, assetId, mime, call.receive())
                         call.respond(HttpStatusCode.NoContent)

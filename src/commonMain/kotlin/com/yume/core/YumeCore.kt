@@ -308,6 +308,13 @@ class YumeCore(
         require(request.permission == "read" || request.permission == "write") {
             "invalid permission"
         }
+        val module = requireNotNull(moduleById[request.moduleId]) {
+            "unknown module: ${request.moduleId}"
+        }
+        val peer = requireNotNull(peer(peerId)) { "unknown peer: $peerId" }
+        require(moduleAllowedFor(module, peer.productId)) {
+            "grant exceeds module access"
+        }
         val existing = database.query(
             """
             SELECT id FROM grants
@@ -367,10 +374,36 @@ class YumeCore(
         moduleId: String,
         resourceId: String? = null,
         write: Boolean = false,
-    ): Boolean = grants(peerId).any { grant ->
-        grant.moduleId == moduleId &&
-            (grant.resourceId == null || grant.resourceId == resourceId) &&
-            (grant.permission == "write" || !write)
+    ): Boolean {
+        val module = moduleById[moduleId] ?: return false
+        val peer = peer(peerId) ?: return false
+        if (!moduleAllowedFor(module, peer.productId)) return false
+        return grants(peerId).any { grant ->
+            grant.moduleId == moduleId &&
+                (grant.resourceId == null || grant.resourceId == resourceId) &&
+                (grant.permission == "write" || !write)
+        }
+    }
+
+    fun assetModules(assetId: String): Set<String> {
+        val result = linkedSetOf<String>()
+        moduleById.forEach { (moduleId, module) ->
+            module.manifest.entities
+                .filter { it.sync && it.assets }
+                .forEach { entity ->
+                    val references = entity.columns.keys.filter {
+                        it == "asset_id" || it.endsWith("_asset_id")
+                    }
+                    if (references.isEmpty()) return@forEach
+                    val where = references.joinToString(" OR ") { "${quote(it)} = ?" }
+                    val found = database.query(
+                        "SELECT 1 FROM ${quote(entity.name)} WHERE $where LIMIT 1",
+                        List(references.size) { assetId },
+                    )
+                    if (found.isNotEmpty()) result += moduleId
+                }
+        }
+        return result
     }
 
     fun syncConflicts(): List<SyncConflictRecord> = database.query(
@@ -577,6 +610,10 @@ class YumeCore(
             "unknown entity: $entityName"
         }
     }
+
+    private fun moduleAllowedFor(module: LoadedModule, productId: String): Boolean =
+        module.manifest.access.isEmpty() ||
+            module.manifest.access.any { it.productId == productId }
 
     private fun ensureCreateValues(
         entity: EntityManifest,
