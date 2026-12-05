@@ -349,6 +349,9 @@ fun main(args: Array<String>) {
                     } else {
                         request.moduleIds.filter { it in allowed }
                     }
+                    if (modules.isEmpty()) {
+                        return@post call.respond(SyncPullResult(request.cursor))
+                    }
                     call.respond(core.pull(request.copy(moduleIds = modules)))
                 }
                 post("/push") {
