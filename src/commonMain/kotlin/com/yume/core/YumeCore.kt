@@ -137,8 +137,17 @@ class YumeCore(
         return WriteResult(record)
     }
 
-    fun pull(request: SyncPullRequest): SyncPullResult {
-        val moduleIds = if (request.moduleIds.isEmpty()) moduleById.keys.toList() else request.moduleIds
+    fun pull(request: SyncPullRequest): SyncPullResult = pull(request, null)
+
+    fun pullForPeer(peerId: String, request: SyncPullRequest): SyncPullResult =
+        pullGranted(request, grants(peerId))
+
+    internal fun pullGranted(request: SyncPullRequest, grants: List<GrantRecord>): SyncPullResult =
+        pull(request, grants.groupBy { it.moduleId })
+
+    private fun pull(request: SyncPullRequest, grantsByModule: Map<String, List<GrantRecord>>?): SyncPullResult {
+        val requested = request.moduleIds.ifEmpty { moduleById.keys.toList() }
+        val moduleIds = if (grantsByModule == null) requested else requested.filter { it in grantsByModule }
         if (moduleIds.isEmpty()) return SyncPullResult(request.cursor)
 
         val placeholders = moduleIds.joinToString(", ") { "?" }
@@ -168,6 +177,8 @@ class YumeCore(
             if (cursor == null || changedAt > cursor) cursor = changedAt
             val key = decodeEntityId(entity, entityId)
             val local = readRowByKey(entity, key) ?: return@forEach
+            val grants = grantsByModule?.let { it[moduleId].orEmpty() }
+            if (grants != null && !permits(grants, local["friend_id"] as? String)) return@forEach
             if (local["deleted_at"] != null) {
                 tombstones += SyncTombstone(moduleId, entityType, entityId, changedAt)
             } else {
@@ -183,19 +194,31 @@ class YumeCore(
         return SyncPullResult(cursor, changes, tombstones, false)
     }
 
-    fun push(request: SyncPushRequest, rebroadcast: Boolean = false): SyncPushResult {
+    fun push(request: SyncPushRequest, rebroadcast: Boolean = false): SyncPushResult =
+        push(request, rebroadcast, null)
+
+    fun pushFromPeer(peerId: String, request: SyncPushRequest): SyncPushResult =
+        push(request, false, grants(peerId).filter { it.permission == "write" }.groupBy { it.moduleId })
+
+    private fun push(
+        request: SyncPushRequest,
+        rebroadcast: Boolean,
+        grantsByModule: Map<String, List<GrantRecord>>?,
+    ): SyncPushResult {
         var appliedChanges = 0
         var appliedTombstones = 0
 
         database.transaction {
             request.changes.forEach { change ->
-                if (applyChange(change)) {
+                val grants = grantsByModule?.let { it[change.moduleId].orEmpty() }
+                if (applyChange(change, grants)) {
                     appliedChanges += 1
                     if (rebroadcast) recordRemoteChange(change)
                 }
             }
             request.tombstones.forEach { tombstone ->
-                if (applyTombstone(tombstone)) {
+                val grants = grantsByModule?.let { it[tombstone.moduleId].orEmpty() }
+                if (applyTombstone(tombstone, grants)) {
                     appliedTombstones += 1
                     if (rebroadcast) recordRemoteTombstone(tombstone)
                 }
@@ -290,18 +313,23 @@ class YumeCore(
         return PeerRecord(peerId, productId, deviceId, name, kind, now, now, pairSecret)
     }
 
-    fun grants(peerId: String): List<GrantRecord> = database.query(
-        "SELECT * FROM grants WHERE peer_id = ? AND revoked_at IS NULL ORDER BY module_id",
-        listOf(peerId),
-    ).map {
-        GrantRecord(
-            peerId = it["peer_id"] as String,
-            moduleId = it["module_id"] as String,
-            resourceId = it["resource_id"] as String?,
-            permission = it["permission"] as String,
-            createdAt = it["created_at"] as String,
-            revokedAt = it["revoked_at"] as String?,
-        )
+    fun grants(peerId: String): List<GrantRecord> {
+        val peer = peer(peerId) ?: return emptyList()
+        return database.query(
+            "SELECT * FROM grants WHERE peer_id = ? AND revoked_at IS NULL ORDER BY module_id",
+            listOf(peerId),
+        ).mapNotNull {
+            val module = moduleById[it["module_id"] as String] ?: return@mapNotNull null
+            val ceiling = permissionCeiling(module, peer.productId) ?: return@mapNotNull null
+            GrantRecord(
+                peerId = it["peer_id"] as String,
+                moduleId = module.manifest.moduleId,
+                resourceId = it["resource_id"] as String?,
+                permission = if (ceiling == "read") "read" else it["permission"] as String,
+                createdAt = it["created_at"] as String,
+                revokedAt = it["revoked_at"] as String?,
+            )
+        }
     }
 
     fun grant(peerId: String, request: GrantRequest) {
@@ -312,7 +340,8 @@ class YumeCore(
             "unknown module: ${request.moduleId}"
         }
         val peer = requireNotNull(peer(peerId)) { "unknown peer: $peerId" }
-        require(moduleAllowedFor(module, peer.productId)) {
+        val ceiling = permissionCeiling(module, peer.productId)
+        require(ceiling == "write" || ceiling == request.permission) {
             "grant exceeds module access"
         }
         val existing = database.query(
@@ -375,19 +404,22 @@ class YumeCore(
         resourceId: String? = null,
         write: Boolean = false,
     ): Boolean {
-        val module = moduleById[moduleId] ?: return false
-        val peer = peer(peerId) ?: return false
-        if (!moduleAllowedFor(module, peer.productId)) return false
-        return grants(peerId).any { grant ->
-            grant.moduleId == moduleId &&
-                (grant.resourceId == null || grant.resourceId == resourceId) &&
-                (grant.permission == "write" || !write)
-        }
+        val matching = grants(peerId).filter { it.moduleId == moduleId && (!write || it.permission == "write") }
+        return permits(matching, resourceId)
     }
 
-    fun assetModules(assetId: String): Set<String> {
+    fun assetModules(assetId: String): Set<String> = assetModules(assetId, null)
+
+    fun peerCanAccessAsset(peerId: String, assetId: String, write: Boolean): Boolean {
+        val matching = grants(peerId).filter { !write || it.permission == "write" }.groupBy { it.moduleId }
+        return assetModules(assetId, matching).isNotEmpty()
+    }
+
+    private fun assetModules(assetId: String, grantsByModule: Map<String, List<GrantRecord>>?): Set<String> {
         val result = linkedSetOf<String>()
         moduleById.forEach { (moduleId, module) ->
+            val grants = grantsByModule?.get(moduleId).orEmpty()
+            if (grantsByModule != null && grants.isEmpty()) return@forEach
             module.manifest.entities
                 .filter { it.sync && it.assets }
                 .forEach { entity ->
@@ -396,11 +428,12 @@ class YumeCore(
                     }
                     if (references.isEmpty()) return@forEach
                     val where = references.joinToString(" OR ") { "${quote(it)} = ?" }
+                    val resource = if ("friend_id" in entity.columns) quote("friend_id") else "NULL AS friend_id"
                     val found = database.query(
-                        "SELECT 1 FROM ${quote(entity.name)} WHERE $where LIMIT 1",
+                        "SELECT $resource FROM ${quote(entity.name)} WHERE $where",
                         List(references.size) { assetId },
                     )
-                    if (found.isNotEmpty()) result += moduleId
+                    if (found.any { grantsByModule == null || permits(grants, it["friend_id"] as? String) }) result += moduleId
                 }
         }
         return result
@@ -611,9 +644,14 @@ class YumeCore(
         }
     }
 
-    private fun moduleAllowedFor(module: LoadedModule, productId: String): Boolean =
-        module.manifest.access.isEmpty() ||
-            module.manifest.access.any { it.productId == productId }
+    internal fun permissionCeiling(module: LoadedModule, remoteProductId: String): String? {
+        if (remoteProductId == productId || module.manifest.access.isEmpty()) return "write"
+        val rules = module.manifest.access.filter { it.productId == remoteProductId }
+        return rules.firstOrNull { it.permission == "write" }?.permission ?: rules.firstOrNull()?.permission
+    }
+
+    private fun permits(grants: List<GrantRecord>, resourceId: String?): Boolean =
+        grants.any { it.resourceId == null || it.resourceId == resourceId }
 
     private fun ensureCreateValues(
         entity: EntityManifest,
@@ -759,7 +797,7 @@ class YumeCore(
         )
     }
 
-    private fun applyChange(change: SyncChange): Boolean {
+    private fun applyChange(change: SyncChange, grants: List<GrantRecord>?): Boolean {
         val entity = moduleById[change.moduleId]?.manifest?.entities
             ?.find { it.name == change.entityType } ?: return false
         if (!entity.sync) return false
@@ -768,6 +806,10 @@ class YumeCore(
             requireNotNull(change.data[it]) { "missing key column: $it" }
         }
         val local = readRowByKey(entity, key)
+        if (grants != null) {
+            if (!permits(grants, change.data["friend_id"]?.jsonText())) return false
+            if (local != null && !permits(grants, local["friend_id"] as? String)) return false
+        }
         if (local != null) {
             val localUpdatedAt = local["updated_at"] as? String ?: ""
             if (localUpdatedAt > change.updatedAt) return false
@@ -784,13 +826,14 @@ class YumeCore(
         return true
     }
 
-    private fun applyTombstone(tombstone: SyncTombstone): Boolean {
+    private fun applyTombstone(tombstone: SyncTombstone, grants: List<GrantRecord>?): Boolean {
         val entity = moduleById[tombstone.moduleId]?.manifest?.entities
             ?.find { it.name == tombstone.entityType } ?: return false
         if (!entity.sync || "deleted_at" !in entity.columns) return false
 
         val key = decodeEntityId(entity, tombstone.entityId)
         val local = readRowByKey(entity, key)
+        if (grants != null && !permits(grants, local?.get("friend_id") as? String)) return false
         if (local != null) {
             val localUpdatedAt = local["updated_at"] as? String ?: ""
             if (localUpdatedAt > tombstone.deletedAt) return false

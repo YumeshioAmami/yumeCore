@@ -7,9 +7,7 @@ import com.yume.core.PeerDiscovery
 import com.yume.core.PeerRecord
 import com.yume.core.ReadRequest
 import com.yume.core.SyncPullRequest
-import com.yume.core.SyncPullResult
 import com.yume.core.SyncPushRequest
-import com.yume.core.SyncPushResult
 import com.yume.core.YUME_CORE_VERSION
 import com.yume.core.YumeCore
 import com.yume.core.manifest.LoadedModule
@@ -18,12 +16,12 @@ import com.yume.core.storage.openDatabase
 import io.ktor.http.ContentType
 import io.ktor.http.HttpStatusCode
 import io.ktor.serialization.kotlinx.json.json
+import io.ktor.server.application.createRouteScopedPlugin
 import io.ktor.server.application.install
 import io.ktor.server.engine.embeddedServer
 import io.ktor.server.netty.Netty
 import io.ktor.server.plugins.contentnegotiation.ContentNegotiation
 import io.ktor.server.request.receive
-import io.ktor.server.request.receiveText
 import io.ktor.server.response.respond
 import io.ktor.server.response.respondBytes
 import io.ktor.server.routing.get
@@ -36,15 +34,23 @@ import io.ktor.websocket.Frame
 import io.ktor.websocket.send
 import java.io.File
 import java.net.HttpURLConnection
+import java.net.InetAddress
 import java.net.URL
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.flow.collect
 import kotlinx.serialization.json.Json
-import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonPrimitive
+
+private val LocalCoreAccess = createRouteScopedPlugin("LocalCoreAccess") {
+    onCall { call ->
+        if (!InetAddress.getByName(call.request.local.remoteAddress).isLoopbackAddress) {
+            call.respond(HttpStatusCode.Forbidden, HostError(HostErrorBody("403", "仅允许本机访问")))
+        }
+    }
+}
 
 fun main(args: Array<String>) {
     val options = args.toList().windowed(2, 2, partialWindows = false)
@@ -112,17 +118,10 @@ fun main(args: Array<String>) {
 
     fun pairingEnabled(): Boolean = setting("sync_pairing_enabled") == "true"
 
-    fun syncModules(remoteProductId: String): List<String> = core.modules()
-        .filter { module ->
-            module.manifest.entities.any { it.sync } &&
-                (module.manifest.access.isEmpty() ||
-                    module.manifest.access.any { it.productId == remoteProductId })
-        }
-        .map { it.manifest.moduleId }
-
     fun grantAll(peerId: String, remoteProductId: String) {
-        syncModules(remoteProductId).forEach { moduleId ->
-            core.grant(peerId, GrantRequest(moduleId, null, "write"))
+        core.modules().filter { module -> module.manifest.entities.any { it.sync } }.forEach { module ->
+            val permission = core.permissionCeiling(module, remoteProductId) ?: return@forEach
+            core.grant(peerId, GrantRequest(module.manifest.moduleId, null, permission))
         }
     }
 
@@ -145,13 +144,20 @@ fun main(args: Array<String>) {
             )
         }
 
-    fun grantedModules(peer: PeerRecord, write: Boolean): Set<String> = core.grants(peer.id)
-        .filter { if (write) it.permission == "write" else it.permission == "read" || it.permission == "write" }
-        .map { it.moduleId }
-        .toSet()
-
     suspend fun error(call: io.ktor.server.application.ApplicationCall, code: HttpStatusCode, message: String) {
         call.respond(code, HostError(HostErrorBody(code.value.toString(), message)))
+    }
+
+    suspend fun saveAsset(call: io.ktor.server.application.ApplicationCall, sha: String, assetId: String) {
+        val mime = call.request.queryParameters["mime"] ?: "application/octet-stream"
+        val data = call.receive<ByteArray>()
+        try {
+            assets.save(sha, assetId, mime, data)
+        } catch (failure: IllegalArgumentException) {
+            error(call, HttpStatusCode.BadRequest, failure.message.orEmpty())
+            return
+        }
+        call.respond(HttpStatusCode.NoContent)
     }
 
     val server = embeddedServer(Netty, host = bind, port = port) {
@@ -159,6 +165,7 @@ fun main(args: Array<String>) {
         install(WebSockets)
         routing {
             route("/core/v1") {
+                install(LocalCoreAccess)
                 get("/modules") {
                     call.respond(core.modules().map { json.parseToJsonElement(it.rawJson) })
                 }
@@ -259,7 +266,12 @@ fun main(args: Array<String>) {
                 }
                 post("/peers/{peer_id}/grant") {
                     val peerId = call.parameters["peer_id"]!!
-                    core.grant(peerId, call.receive<GrantRequest>())
+                    val request = call.receive<GrantRequest>()
+                    try {
+                        core.grant(peerId, request)
+                    } catch (failure: IllegalArgumentException) {
+                        return@post error(call, HttpStatusCode.BadRequest, failure.message.orEmpty())
+                    }
                     call.respond(HttpStatusCode.NoContent)
                 }
                 get("/peers/{peer_id}/grants") {
@@ -278,7 +290,7 @@ fun main(args: Array<String>) {
                     try {
                         val request = call.receive<SyncRunRequest>()
                         val result = if (request.channel == "server") {
-                            SyncRunner(core, deviceId, assets, null, serverToken).runServer(request.direction)
+                            SyncRunner(core, deviceId, productId, assets, null, serverToken).runServer(request.direction)
                         } else {
                             val peer = request.peerId?.let(core::peer)
                                 ?: return@post error(call, HttpStatusCode.BadRequest, "缺少 peer_id")
@@ -290,7 +302,7 @@ fun main(args: Array<String>) {
                             if (host == null || port == null) {
                                 return@post error(call, HttpStatusCode.NotFound, "设备不在线")
                             }
-                            SyncRunner(core, deviceId, assets, null, serverToken)
+                            SyncRunner(core, deviceId, productId, assets, null, serverToken)
                                 .runLan(peer, host, port, request.direction)
                         }
                         call.respond(result)
@@ -337,22 +349,7 @@ fun main(args: Array<String>) {
                     if (request.deviceId != peer.deviceId) {
                         return@post error(call, HttpStatusCode.Forbidden, "device_id 不匹配")
                     }
-                    val allowed = core.grants(peer.id)
-                        .filter { it.permission == "read" || it.permission == "write" }
-                        .map { it.moduleId }
-                        .toSet()
-                    if (allowed.isEmpty()) {
-                        return@post call.respond(SyncPullResult(request.cursor))
-                    }
-                    val modules = if (request.moduleIds.isEmpty()) {
-                        allowed.toList()
-                    } else {
-                        request.moduleIds.filter { it in allowed }
-                    }
-                    if (modules.isEmpty()) {
-                        return@post call.respond(SyncPullResult(request.cursor))
-                    }
-                    call.respond(core.pull(request.copy(moduleIds = modules)))
+                    call.respond(core.pullForPeer(peer.id, request))
                 }
                 post("/push") {
                     val peer = peerFromCall(call)
@@ -361,21 +358,7 @@ fun main(args: Array<String>) {
                     if (request.deviceId != peer.deviceId) {
                         return@post error(call, HttpStatusCode.Forbidden, "device_id 不匹配")
                     }
-                    val writable = core.grants(peer.id)
-                        .filter { it.permission == "write" }
-                        .map { it.moduleId }
-                        .toSet()
-                    if (writable.isEmpty()) {
-                        return@post call.respond(SyncPushResult(request.cursor))
-                    }
-                    call.respond(
-                        core.push(
-                            request.copy(
-                                changes = request.changes.filter { it.moduleId in writable },
-                                tombstones = request.tombstones.filter { it.moduleId in writable },
-                            ),
-                        ),
-                    )
+                    call.respond(core.pushFromPeer(peer.id, request))
                 }
                 post("/call") {
                     error(call, HttpStatusCode.NotFound, "未声明可调用能力")
@@ -383,11 +366,10 @@ fun main(args: Array<String>) {
                 get("/assets") {
                     val peer = peerFromCall(call)
                         ?: return@get error(call, HttpStatusCode.Unauthorized, "token 无效")
-                    val readable = grantedModules(peer, write = false)
                     call.respond(
                         AssetListResponse(
                             assets.list().filter { asset ->
-                                core.assetModules(asset.assetId).any { it in readable }
+                                core.peerCanAccessAsset(peer.id, asset.assetId, write = false)
                             },
                         ),
                     )
@@ -396,10 +378,9 @@ fun main(args: Array<String>) {
                     val peer = peerFromCall(call)
                         ?: return@get error(call, HttpStatusCode.Unauthorized, "token 无效")
                     val sha = call.parameters["sha256"]!!
-                    val info = assets.list().firstOrNull { it.sha256 == sha }
-                        ?: return@get error(call, HttpStatusCode.NotFound, "附件不存在")
-                    val readable = grantedModules(peer, write = false)
-                    if (core.assetModules(info.assetId).none { it in readable }) {
+                    val matching = assets.list().filter { it.sha256 == sha }
+                    if (matching.isEmpty()) return@get error(call, HttpStatusCode.NotFound, "附件不存在")
+                    if (matching.none { core.peerCanAccessAsset(peer.id, it.assetId, write = false) }) {
                         return@get error(call, HttpStatusCode.Forbidden, "附件未授权")
                     }
                     val file = assets.file(sha)
@@ -412,13 +393,10 @@ fun main(args: Array<String>) {
                     val sha = call.parameters["sha256"]!!
                     val assetId = call.request.queryParameters["asset_id"]
                         ?: return@post error(call, HttpStatusCode.BadRequest, "缺少 asset_id")
-                    val writable = grantedModules(peer, write = true)
-                    if (core.assetModules(assetId).none { it in writable }) {
+                    if (!core.peerCanAccessAsset(peer.id, assetId, write = true)) {
                         return@post error(call, HttpStatusCode.Forbidden, "附件未授权")
                     }
-                    val mime = call.request.queryParameters["mime"] ?: "application/octet-stream"
-                    assets.save(sha, assetId, mime, call.receive())
-                    call.respond(HttpStatusCode.NoContent)
+                    saveAsset(call, sha, assetId)
                 }
             }
 
@@ -458,9 +436,7 @@ fun main(args: Array<String>) {
                         val sha = call.parameters["sha256"]!!
                         val assetId = call.request.queryParameters["asset_id"]
                             ?: return@post error(call, HttpStatusCode.BadRequest, "缺少 asset_id")
-                        val mime = call.request.queryParameters["mime"] ?: "application/octet-stream"
-                        assets.save(sha, assetId, mime, call.receive())
-                        call.respond(HttpStatusCode.NoContent)
+                        saveAsset(call, sha, assetId)
                     }
                 }
             }

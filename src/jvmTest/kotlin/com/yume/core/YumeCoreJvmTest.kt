@@ -13,6 +13,7 @@ import kotlinx.serialization.json.put
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
@@ -267,9 +268,60 @@ class YumeCoreJvmTest {
         }
     }
 
-    private fun newCore(path: String, deviceId: String): YumeCore =
+    @Test
+    fun limitsPeerSynchronizationToTheGrantedFriend() {
+        val path = Files.createTempFile("yumecore-scoped-grant", ".db")
+        val core = newCore(path.toString(), "device-a", testManifest().replace(
+            """{ "product_id": "yumeFriend", "permission": "write" }""",
+            """{ "product_id": "reader", "permission": "read" }, { "product_id": "writer", "permission": "write" }""",
+        ))
+        try {
+            core.createPeer("reader", "reader", "device-b", "reader", "unknown", "secret")
+            core.createPeer("writer", "writer", "device-c", "writer", "unknown", "secret")
+            assertFailsWith<IllegalArgumentException> {
+                core.grant("reader", GrantRequest("thought", null, "write"))
+            }
+            core.grant("reader", GrantRequest("thought", "friend-a", "read"))
+            core.grant("writer", GrantRequest("thought", "friend-a", "write"))
+
+            for ((id, friend) in listOf("a" to "friend-a", "b" to "friend-b")) {
+                core.write(WriteRequest("thought", "thoughts", WriteOp.CREATE, buildJsonObject {
+                    put("id", id)
+                    put("friend_id", friend)
+                    put("content", "thought $id")
+                    put("asset_id", "asset-$id")
+                    put("kind", "casual")
+                    put("state", "pending")
+                    put("source", "model")
+                }))
+            }
+
+            val readerRequest = SyncPullRequest("device-b", moduleIds = listOf("thought"))
+            val first = core.pullForPeer("reader", readerRequest)
+            assertEquals(listOf("a"), first.changes.map { it.entityId })
+            assertTrue(core.peerCanAccessAsset("reader", "asset-a", write = false))
+            assertFalse(core.peerCanAccessAsset("reader", "asset-a", write = true))
+            assertFalse(core.peerCanAccessAsset("reader", "asset-b", write = false))
+
+            val future = "2030-01-01T00:00:00Z"
+            core.pushFromPeer("writer", SyncPushRequest("device-c", tombstones = listOf(
+                SyncTombstone("thought", "thoughts", "a", future),
+                SyncTombstone("thought", "thoughts", "b", future),
+            )))
+            assertEquals(listOf(JsonPrimitive("b")), core.read(ReadRequest("thought", "thoughts")).items.map { it["id"] })
+            core.write(WriteRequest("thought", "thoughts", WriteOp.DELETE, buildJsonObject { put("id", "b") }))
+            assertTrue(core.pullForPeer("reader", readerRequest.copy(cursor = first.cursor)).tombstones.isEmpty())
+            core.revokeGrant("reader", "thought", "friend-a")
+            assertTrue(core.pullForPeer("reader", readerRequest).changes.isEmpty())
+        } finally {
+            core.close()
+            Files.deleteIfExists(path)
+        }
+    }
+
+    private fun newCore(path: String, deviceId: String, manifest: String = testManifest()): YumeCore =
         YumeCore(
-            modules = listOf(ManifestLoader.load(testManifest())),
+            modules = listOf(ManifestLoader.load(manifest)),
             database = openDatabase(path),
             deviceId = deviceId,
             productId = "yumeFriend",

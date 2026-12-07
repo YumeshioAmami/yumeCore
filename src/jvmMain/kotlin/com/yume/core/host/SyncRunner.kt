@@ -23,6 +23,7 @@ import kotlinx.serialization.json.jsonPrimitive
 class SyncRunner(
     private val core: YumeCore,
     private val deviceId: String,
+    private val productId: String,
     private val assets: HostAssets,
     private val serverUrl: String?,
     private val serverToken: String?,
@@ -45,19 +46,16 @@ class SyncRunner(
             .filter { it.permission == "read" || it.permission == "write" }
             .map { it.moduleId }
             .distinct()
-        val pushModules = remoteGrants
-            .filter { it.permission == "write" }
-            .map { it.moduleId }
-            .toSet()
-        resetCursorsOnGrantChange(peer.id, pullModules, pushModules)
+        val writeGrants = remoteGrants.filter { it.permission == "write" }
+        resetCursorsOnGrantChange(peer.id, remoteGrants)
         var pushed = 0
         var pulled = 0
         var assetsSent = 0
         var assetsReceived = 0
 
-        if ((direction == "push" || direction == "both") && pushModules.isNotEmpty()) {
+        if ((direction == "push" || direction == "both") && writeGrants.isNotEmpty()) {
             val cursor = cursor("peer:${peer.id}:push_cursor")
-            val local = core.pull(SyncPullRequest(deviceId, cursor, pushModules.toList()))
+            val local = core.pullGranted(SyncPullRequest(deviceId, cursor), writeGrants)
             val changes = local.changes
             val tombstones = local.tombstones
             if (changes.isNotEmpty() || tombstones.isNotEmpty()) {
@@ -282,10 +280,10 @@ class SyncRunner(
 
     private fun resetCursorsOnGrantChange(
         peerId: String,
-        readable: List<String>,
-        writable: Set<String>,
+        grants: List<GrantRecord>,
     ) {
-        val signature = readable.sorted().joinToString(",") + "|" + writable.sorted().joinToString(",")
+        val permissions = grants.sortedWith(compareBy(GrantRecord::moduleId, GrantRecord::resourceId, GrantRecord::permission))
+        val signature = json.encodeToString(permissions.map { listOf(it.moduleId, it.resourceId, it.permission) })
         val key = "peer:$peerId:grant_signature"
         if (core.syncState(key) == signature) return
         core.putSyncState("peer:$peerId:push_cursor", "")
@@ -299,7 +297,7 @@ class SyncRunner(
             "settings",
             mapOf(
                 "scope" to JsonPrimitive("product"),
-                "owner_id" to JsonPrimitive("yumeFriend"),
+                "owner_id" to JsonPrimitive(productId),
                 "key" to JsonPrimitive(key),
             ),
             limit = 1,

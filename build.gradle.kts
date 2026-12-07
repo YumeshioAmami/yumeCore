@@ -1,11 +1,13 @@
 import org.jetbrains.kotlin.gradle.dsl.JvmTarget
 import org.gradle.api.tasks.JavaExec
 import org.gradle.api.tasks.bundling.Jar
+import org.gradle.api.tasks.bundling.Zip
 
 plugins {
     kotlin("multiplatform") version "2.1.20"
     kotlin("plugin.serialization") version "2.1.20"
     id("com.android.library") version "8.7.3"
+    `maven-publish`
 }
 
 group = "com.yume"
@@ -13,6 +15,7 @@ version = "0.2.0"
 
 kotlin {
     androidTarget {
+        publishLibraryVariants("release")
         compilerOptions {
             jvmTarget.set(JvmTarget.JVM_17)
         }
@@ -26,8 +29,8 @@ kotlin {
 
     sourceSets {
         commonMain.dependencies {
-            implementation("org.jetbrains.kotlinx:kotlinx-coroutines-core:1.10.1")
-            implementation("org.jetbrains.kotlinx:kotlinx-serialization-json:1.8.1")
+            api("org.jetbrains.kotlinx:kotlinx-coroutines-core:1.10.1")
+            api("org.jetbrains.kotlinx:kotlinx-serialization-json:1.8.1")
         }
 
         commonTest.dependencies {
@@ -54,6 +57,27 @@ kotlin {
             implementation("androidx.test.ext:junit:1.2.1")
         }
     }
+}
+
+val releaseMavenDirectory = layout.buildDirectory.dir("release-maven")
+
+publishing {
+    repositories {
+        maven {
+            name = "releaseBundle"
+            url = uri(releaseMavenDirectory)
+        }
+    }
+}
+
+tasks.register<Zip>("releaseMavenZip") {
+    group = "build"
+    dependsOn("publishAllPublicationsToReleaseBundleRepository")
+    from(releaseMavenDirectory)
+    archiveBaseName.set("yumeCore-maven")
+    destinationDirectory.set(layout.buildDirectory.dir("distributions"))
+    isPreserveFileTimestamps = false
+    isReproducibleFileOrder = true
 }
 
 tasks.register<JavaExec>("runHost") {
