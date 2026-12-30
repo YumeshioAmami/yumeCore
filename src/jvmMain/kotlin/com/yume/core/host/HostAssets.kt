@@ -1,5 +1,7 @@
 package com.yume.core.host
 
+import com.yume.core.AssetInfo
+import com.yume.core.PeerAssetStore
 import java.io.File
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption.ATOMIC_MOVE
@@ -14,11 +16,11 @@ import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 
-class HostAssets(root: File?) {
+class HostAssets(root: File?) : PeerAssetStore {
     private val directory = root
     private val json = Json { ignoreUnknownKeys = true; prettyPrint = true }
 
-    fun list(): List<AssetInfo> {
+    override fun list(): List<AssetInfo> {
         val index = loadIndex() ?: return emptyList()
         return index.mapNotNull { (assetId, item) ->
             val sha = item["sha256"]?.jsonPrimitive?.contentOrNull ?: return@mapNotNull null
@@ -40,8 +42,10 @@ class HostAssets(root: File?) {
         }
     }
 
+    override fun bytes(sha: String): ByteArray? = file(sha)?.readBytes()
+
     @Synchronized
-    fun save(sha: String, assetId: String, mime: String, data: ByteArray) {
+    override fun save(sha: String, assetId: String, mime: String, data: ByteArray) {
         val id = assetId
         require(UUID.fromString(id).toString().equals(id, ignoreCase = true)) { "asset_id 不是 UUID" }
         val actual = HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(data))

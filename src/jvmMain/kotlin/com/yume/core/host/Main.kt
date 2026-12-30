@@ -1,9 +1,13 @@
 package com.yume.core.host
 
+import com.yume.core.AssetListResponse
+import com.yume.core.LanPeers
+import com.yume.core.lanAddresses
+import com.yume.core.PeerFailure
+import com.yume.core.PeerInfo
+import com.yume.core.SyncRunner
 import com.yume.core.GrantRequest
 import com.yume.core.PairRequest
-import com.yume.core.PairResult
-import com.yume.core.PeerDiscovery
 import com.yume.core.PeerRecord
 import com.yume.core.ReadRequest
 import com.yume.core.SyncPullRequest
@@ -33,11 +37,7 @@ import io.ktor.server.websocket.webSocket
 import io.ktor.websocket.Frame
 import io.ktor.websocket.send
 import java.io.File
-import java.net.HttpURLConnection
 import java.net.InetAddress
-import java.net.URL
-import java.util.UUID
-import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.flow.collect
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonPrimitive
@@ -76,32 +76,6 @@ fun main(args: Array<String>) {
         encodeDefaults = true
         ignoreUnknownKeys = true
     }
-    val discovered = ConcurrentHashMap<String, com.yume.core.DiscoveredPeer>()
-    val discovery = runCatching {
-        PeerDiscovery(
-            productId = productId,
-            deviceId = deviceId,
-            coreVersion = YUME_CORE_VERSION,
-            port = port,
-            onFound = { peer ->
-                if (peer.deviceId != deviceId && peer.protocolVersion == 1) {
-                    discovered[peer.deviceId] = peer
-                    core.upsertDevice(
-                        com.yume.core.DeviceRecord(
-                            id = peer.deviceId,
-                            name = peer.productId,
-                            kind = "unknown",
-                            productId = peer.productId,
-                            lastSeenAt = java.time.Instant.now().toString(),
-                            createdAt = java.time.Instant.now().toString(),
-                        ),
-                    )
-                }
-            },
-            onLost = { discovered.remove(it) },
-        )
-    }.getOrNull()
-
     fun setting(key: String): String? = core.read(
         ReadRequest(
             "settings",
@@ -118,12 +92,7 @@ fun main(args: Array<String>) {
 
     fun pairingEnabled(): Boolean = setting("sync_pairing_enabled") == "true"
 
-    fun grantAll(peerId: String, remoteProductId: String) {
-        core.modules().filter { module -> module.manifest.entities.any { it.sync } }.forEach { module ->
-            val permission = core.permissionCeiling(module, remoteProductId) ?: return@forEach
-            core.grant(peerId, GrantRequest(module.manifest.moduleId, null, permission))
-        }
-    }
+    val lan = LanPeers(core, productId, deviceId, port, assets, ::pairingEnabled, setOf("companion_summary"))
 
     fun peerFromToken(token: String?): PeerRecord? =
         token?.let { value -> core.peers().find { it.pairSecret == value } }
@@ -131,8 +100,8 @@ fun main(args: Array<String>) {
     fun peerFromCall(call: io.ktor.server.application.ApplicationCall): PeerRecord? =
         peerFromToken(call.request.headers["X-YF-Peer-Token"])
 
-    fun discoveredDevices(): List<DiscoveredDevice> = discovered.values
-        .sortedBy { it.deviceId }
+    fun discoveredDevices(): List<DiscoveredDevice> = lan.discovered.value
+        .sortedWith(compareBy({ it.productId }, { it.deviceId }))
         .map {
             DiscoveredDevice(
                 id = it.deviceId,
@@ -192,77 +161,41 @@ fun main(args: Array<String>) {
                 get("/peers") {
                     call.respond(core.peers())
                 }
+                get("/sync/listen") {
+                    call.respond(PairingListener(port, lanAddresses().mapNotNull { it.hostAddress }))
+                }
+                get("/peers/{peer_id}/snapshot/{module_id}") {
+                    val peer = call.parameters["peer_id"]?.let(core::peer)
+                        ?: return@get error(call, HttpStatusCode.NotFound, "未找到配对软件")
+                    try {
+                        call.respond(lan.snapshot(peer, call.parameters["module_id"].orEmpty()))
+                    } catch (failure: PeerFailure) {
+                        error(call, HttpStatusCode.fromValue(failure.status), failure.message.orEmpty())
+                    } catch (failure: java.io.IOException) {
+                        error(call, HttpStatusCode.BadGateway, "无法连接对端软件：${failure.message}")
+                    }
+                }
                 post("/pair") {
                     val request = call.receive<PairDeviceRequest>()
-                    val remote = discovered[request.deviceId]
-                        ?: return@post error(call, HttpStatusCode.NotFound, "设备不在线")
-                    val payload = json.encodeToString(
-                        PairRequest(productId, deviceId, 1),
-                    )
-                    val response = httpJson(
-                        "POST",
-                        "http://${remote.host}:${remote.port}/peer/v1/pair/request",
-                        payload.encodeToByteArray(),
-                        emptyMap(),
-                    )
-                    val result = json.decodeFromString<PairResult>(response.decodeToString())
-                    core.createPeer(
-                        peerId = result.peerId,
-                        productId = remote.productId,
-                        deviceId = remote.deviceId,
-                        name = remote.productId,
-                        kind = "unknown",
-                        pairSecret = result.pairSecret,
-                    )
-                    core.putSyncState(
-                        "peer_address:${remote.deviceId}",
-                        "${remote.host}:${remote.port}",
-                    )
-                    grantAll(result.peerId, remote.productId)
-                    call.respond(result)
+                    try {
+                        call.respond(lan.pairDiscovered(request.productId, request.deviceId))
+                    } catch (failure: PeerFailure) {
+                        error(call, HttpStatusCode.fromValue(failure.status), failure.message.orEmpty())
+                    } catch (failure: java.io.IOException) {
+                        error(call, HttpStatusCode.BadGateway, "无法连接对端软件：${failure.message}")
+                    }
                 }
                 post("/pair/address") {
                     val request = call.receive<PairAddressRequest>()
-                    val info = json.decodeFromString<PeerInfo>(
-                        httpJson(
-                            "GET",
-                            "http://${request.host}:${request.port}/peer/v1/info",
-                            null,
-                            emptyMap(),
-                        ).decodeToString(),
-                    )
-                    val payload = json.encodeToString(
-                        PairRequest(productId, deviceId, 1),
-                    )
-                    val response = httpJson(
-                        "POST",
-                        "http://${request.host}:${request.port}/peer/v1/pair/request",
-                        payload.encodeToByteArray(),
-                        emptyMap(),
-                    )
-                    val result = json.decodeFromString<PairResult>(response.decodeToString())
-                    discovered[info.deviceId] = com.yume.core.DiscoveredPeer(
-                        productId = info.productId,
-                        deviceId = info.deviceId,
-                        protocolVersion = info.protocolVersion,
-                        coreVersion = "",
-                        host = request.host,
-                        port = request.port,
-                    )
-                    core.putSyncState(
-                        "peer_address:${info.deviceId}",
-                        "${request.host}:${request.port}",
-                    )
-                    core.createPeer(
-                        peerId = result.peerId,
-                        productId = info.productId,
-                        deviceId = info.deviceId,
-                        name = request.name,
-                        kind = request.kind,
-                        pairSecret = result.pairSecret,
-                    )
-                    grantAll(result.peerId, info.productId)
-                    call.respond(result)
+                    try {
+                        call.respond(lan.pair(request.host, request.port, request.name, request.kind))
+                    } catch (failure: PeerFailure) {
+                        error(call, HttpStatusCode.fromValue(failure.status), failure.message.orEmpty())
+                    } catch (failure: IllegalArgumentException) {
+                        error(call, HttpStatusCode.BadRequest, failure.message.orEmpty())
+                    } catch (failure: java.io.IOException) {
+                        error(call, HttpStatusCode.BadGateway, "无法连接对端软件：${failure.message}")
+                    }
                 }
                 post("/peers/{peer_id}/grant") {
                     val peerId = call.parameters["peer_id"]!!
@@ -294,18 +227,11 @@ fun main(args: Array<String>) {
                         } else {
                             val peer = request.peerId?.let(core::peer)
                                 ?: return@post error(call, HttpStatusCode.BadRequest, "缺少 peer_id")
-                            val live = discovered[peer.deviceId]
-                            val saved = core.syncState("peer_address:${peer.deviceId}")
-                                ?.split(":", limit = 2)
-                            val host = live?.host ?: saved?.getOrNull(0)
-                            val port = live?.port ?: saved?.getOrNull(1)?.toIntOrNull()
-                            if (host == null || port == null) {
-                                return@post error(call, HttpStatusCode.NotFound, "设备不在线")
-                            }
-                            SyncRunner(core, deviceId, productId, assets, null, serverToken)
-                                .runLan(peer, host, port, request.direction)
+                            lan.run(peer, request.direction)
                         }
                         call.respond(result)
+                    } catch (failure: PeerFailure) {
+                        error(call, HttpStatusCode.fromValue(failure.status), failure.message.orEmpty())
                     } catch (error: Exception) {
                         error(call, HttpStatusCode.InternalServerError, error.message ?: "同步失败")
                     }
@@ -318,24 +244,11 @@ fun main(args: Array<String>) {
                 }
                 post("/pair/request") {
                     val request = call.receive<PairRequest>()
-                    if (!pairingEnabled()) {
-                        return@post error(call, HttpStatusCode.Forbidden, "目标设备未允许配对")
+                    try {
+                        call.respond(lan.accept(request, call.request.local.remoteAddress))
+                    } catch (failure: PeerFailure) {
+                        error(call, HttpStatusCode.fromValue(failure.status), failure.message.orEmpty())
                     }
-                    if (request.protocolVersion != 1) {
-                        return@post error(call, HttpStatusCode.Conflict, "协议版本不一致")
-                    }
-                    val peerId = UUID.randomUUID().toString()
-                    val secret = UUID.randomUUID().toString()
-                    core.createPeer(
-                        peerId = peerId,
-                        productId = request.productId,
-                        deviceId = request.deviceId,
-                        name = request.productId,
-                        kind = "unknown",
-                        pairSecret = secret,
-                    )
-                    grantAll(peerId, request.productId)
-                    call.respond(PairResult(peerId, secret))
                 }
                 get("/grants") {
                     val peer = peerFromCall(call)
@@ -444,10 +357,12 @@ fun main(args: Array<String>) {
     }
 
     server.start(wait = false)
-    runCatching { discovery?.start() }
+    if (!InetAddress.getByName(bind).isLoopbackAddress) {
+        runCatching { lan.start() }.onFailure { System.err.println("yumeCore mDNS: ${it.message}") }
+    }
     Runtime.getRuntime().addShutdownHook(
         Thread {
-            discovery?.stop()
+            lan.stop()
             core.close()
             runCatching { server.stop(500, 1_000) }
         },
@@ -462,28 +377,4 @@ private fun loadModules(directory: File): List<LoadedModule> {
         .orEmpty()
         .sortedBy { it.name }
         .map { ManifestLoader.load(it.readText()) }
-}
-
-private fun httpJson(
-    method: String,
-    url: String,
-    body: ByteArray?,
-    headers: Map<String, String>,
-): ByteArray {
-    val connection = URL(url).openConnection() as HttpURLConnection
-    connection.requestMethod = method
-    connection.connectTimeout = 10_000
-    connection.readTimeout = 60_000
-    headers.forEach { (key, value) -> connection.setRequestProperty(key, value) }
-    if (body != null) {
-        connection.doOutput = true
-        connection.setRequestProperty("Content-Type", "application/json")
-        connection.outputStream.use { it.write(body) }
-    }
-    val code = connection.responseCode
-    val stream = if (code in 200..299) connection.inputStream else connection.errorStream
-    val data = stream?.use { it.readBytes() } ?: ByteArray(0)
-    connection.disconnect()
-    if (code !in 200..299) error("请求失败：$code ${data.decodeToString()}")
-    return data
 }

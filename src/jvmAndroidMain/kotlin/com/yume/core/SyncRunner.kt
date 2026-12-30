@@ -1,15 +1,5 @@
-package com.yume.core.host
+package com.yume.core
 
-import com.yume.core.GrantRecord
-import com.yume.core.PeerRecord
-import com.yume.core.ReadRequest
-import com.yume.core.SyncPullRequest
-import com.yume.core.SyncPullResult
-import com.yume.core.SyncPushRequest
-import com.yume.core.SyncChange
-import com.yume.core.YumeCore
-import java.net.HttpURLConnection
-import java.net.URL
 import java.net.URLEncoder
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
@@ -20,11 +10,11 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonPrimitive
 
-class SyncRunner(
+internal class SyncRunner(
     private val core: YumeCore,
     private val deviceId: String,
     private val productId: String,
-    private val assets: HostAssets,
+    private val assets: PeerAssetStore,
     private val serverUrl: String?,
     private val serverToken: String?,
 ) {
@@ -36,7 +26,7 @@ class SyncRunner(
         port: Int,
         direction: String,
     ): SyncRunResult {
-        val base = "http://$host:$port"
+        val base = peerBaseUrl(host, port)
         val headers = mapOf("X-YF-Peer-Token" to peer.pairSecret)
         val remoteGrants = getJson(
             "$base/peer/v1/grants",
@@ -95,10 +85,10 @@ class SyncRunner(
         return SyncRunResult(pushed, pulled, assetsSent, assetsReceived)
     }
 
-    fun runServer(direction: String): SyncRunResult {
-        val base = (serverUrl ?: setting("sync_server_url"))?.trimEnd('/')
+    fun runServer(direction: String, url: String? = serverUrl, tokenOverride: String? = serverToken): SyncRunResult {
+        val base = (url ?: setting("sync_server_url"))?.trimEnd('/')
             ?: error("未配置同步服务器")
-        val token = serverToken?.takeIf { it.isNotBlank() }
+        val token = tokenOverride?.takeIf { it.isNotBlank() }
             ?: setting("sync_server_token")
             ?: error("未配置服务器 token")
         val headers = mapOf("X-YF-Server-Token" to token)
@@ -158,19 +148,21 @@ class SyncRunner(
         assetIds: Set<String>,
         server: Boolean,
     ): Int {
-        if (assetIds.isEmpty() || assets.list().isEmpty()) return 0
+        if (assetIds.isEmpty()) return 0
         val remote = getJson("$base/assets", headers)
             .let { json.decodeFromString<AssetListResponse>(it).items }
             .associateBy { it.assetId }
+        val local = assets.list().associateBy { it.assetId }
         var count = 0
         assetIds.forEach { assetId ->
-            if (remote.containsKey(assetId)) return@forEach
-            val sha = assets.shaFor(assetId) ?: return@forEach
-            val file = assets.file(sha) ?: return@forEach
-            val mime = assets.list().firstOrNull { it.assetId == assetId }?.mime.orEmpty()
+            val info = local[assetId] ?: return@forEach
+            val sha = info.sha256
+            if (remote[assetId]?.sha256 == sha) return@forEach
+            val mime = info.mime
             if (server && mime.startsWith("audio/")) return@forEach
             val query = "?asset_id=${encode(assetId)}&mime=${encode(mime)}"
-            postBytes("$base/assets/$sha$query", headers, file.readBytes())
+            val bytes = assets.bytes(sha) ?: return@forEach
+            postBytes("$base/assets/$sha$query", headers, bytes)
             count += 1
         }
         return count
@@ -255,25 +247,11 @@ class SyncRunner(
         headers: Map<String, String>,
         body: ByteArray?,
     ): ByteArray {
-        val connection = URL(url).openConnection() as HttpURLConnection
-        connection.requestMethod = method
-        connection.connectTimeout = 10_000
-        connection.readTimeout = 60_000
-        headers.forEach { (name, value) -> connection.setRequestProperty(name, value) }
-        if (body != null) {
-            connection.doOutput = true
-            connection.outputStream.use { it.write(body) }
-        }
-        val code = connection.responseCode
-        val stream = if (code in 200..299) connection.inputStream else connection.errorStream
-        val data = stream?.use { it.readBytes() } ?: ByteArray(0)
-        connection.disconnect()
-        if (code !in 200..299) error("同步请求失败：$code ${data.decodeToString()}")
-        return data
+        return peerHttp(method, url, headers, body, direct = "X-YF-Peer-Token" in headers)
     }
 
     private fun encode(value: String): String =
-        URLEncoder.encode(value, Charsets.UTF_8)
+        URLEncoder.encode(value, Charsets.UTF_8.name())
 
     private fun cursor(key: String): String? =
         core.syncState(key)?.takeIf { it.isNotBlank() && it != "null" }

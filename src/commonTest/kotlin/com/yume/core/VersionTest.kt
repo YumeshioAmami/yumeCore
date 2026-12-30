@@ -6,6 +6,6 @@ import kotlin.test.assertEquals
 class VersionTest {
     @Test
     fun version() {
-        assertEquals("0.2.0", YUME_CORE_VERSION)
+        assertEquals("0.2.1", YUME_CORE_VERSION)
     }
 }

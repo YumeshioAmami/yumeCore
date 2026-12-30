@@ -11,7 +11,7 @@ plugins {
 }
 
 group = "com.yume"
-version = "0.2.0"
+version = "0.2.1"
 
 kotlin {
     androidTarget {
@@ -28,6 +28,15 @@ kotlin {
     }
 
     sourceSets {
+        val jvmAndroidMain by creating {
+            dependsOn(commonMain.get())
+            dependencies {
+                implementation("org.jmdns:jmdns:3.5.12")
+            }
+        }
+        jvmMain.get().dependsOn(jvmAndroidMain)
+        androidMain.get().dependsOn(jvmAndroidMain)
+
         commonMain.dependencies {
             api("org.jetbrains.kotlinx:kotlinx-coroutines-core:1.10.1")
             api("org.jetbrains.kotlinx:kotlinx-serialization-json:1.8.1")
@@ -39,7 +48,6 @@ kotlin {
 
         jvmMain.dependencies {
             implementation("org.xerial:sqlite-jdbc:3.54.1.0")
-            implementation("org.jmdns:jmdns:3.5.12")
             implementation("io.ktor:ktor-server-core-jvm:3.1.1")
             implementation("io.ktor:ktor-server-netty-jvm:3.1.1")
             implementation("io.ktor:ktor-server-content-negotiation-jvm:3.1.1")
@@ -48,7 +56,7 @@ kotlin {
         }
 
         androidMain.dependencies {
-            implementation("org.jmdns:jmdns:3.5.12")
+            implementation("org.nanohttpd:nanohttpd:2.3.1")
         }
 
         androidInstrumentedTest.dependencies {
@@ -85,6 +93,9 @@ tasks.register<JavaExec>("runHost") {
     dependsOn("jvmJar")
     classpath = files(tasks.named("jvmJar")) + configurations["jvmRuntimeClasspath"]
     mainClass.set("com.yume.core.host.MainKt")
+    if (System.getProperty("os.name").startsWith("Windows")) {
+        jvmArgs("-Djava.net.preferIPv4Stack=true")
+    }
 }
 
 tasks.register<Jar>("hostJar") {

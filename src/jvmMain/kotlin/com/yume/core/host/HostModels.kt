@@ -7,6 +7,8 @@ import kotlinx.serialization.Serializable
 data class PairDeviceRequest(
     @SerialName("device_id")
     val deviceId: String,
+    @SerialName("product_id")
+    val productId: String = "",
 )
 
 @Serializable
@@ -15,7 +17,7 @@ data class PairAddressRequest(
     val port: Int,
     @SerialName("product_id")
     val productId: String = "yumeFriend",
-    val name: String = "yumeFriend",
+    val name: String = "",
     val kind: String = "unknown",
 )
 
@@ -39,16 +41,6 @@ data class SyncRunRequest(
 )
 
 @Serializable
-data class SyncRunResult(
-    val pushed: Int = 0,
-    val pulled: Int = 0,
-    @SerialName("assets_sent")
-    val assetsSent: Int = 0,
-    @SerialName("assets_received")
-    val assetsReceived: Int = 0,
-)
-
-@Serializable
 data class HostError(
     val error: HostErrorBody,
 )
@@ -60,26 +52,4 @@ data class HostErrorBody(
 )
 
 @Serializable
-data class AssetInfo(
-    @SerialName("asset_id")
-    val assetId: String,
-    val sha256: String,
-    val kind: String = "",
-    val mime: String = "",
-    val size: Long = 0,
-)
-
-@Serializable
-data class AssetListResponse(
-    val items: List<AssetInfo> = emptyList(),
-)
-
-@Serializable
-data class PeerInfo(
-    @SerialName("product_id")
-    val productId: String,
-    @SerialName("device_id")
-    val deviceId: String,
-    @SerialName("protocol_version")
-    val protocolVersion: Int = 1,
-)
+internal data class PairingListener(val port: Int, val hosts: List<String>)

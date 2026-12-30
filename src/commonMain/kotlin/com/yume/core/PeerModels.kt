@@ -56,6 +56,8 @@ data class PairRequest(
     val deviceId: String,
     @SerialName("protocol_version")
     val protocolVersion: Int,
+    @SerialName("listen_port")
+    val listenPort: Int? = null,
 )
 
 @Serializable
